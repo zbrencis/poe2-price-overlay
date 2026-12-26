@@ -187,18 +187,164 @@ Item Level: 82
 
 def test_trade_api_payload_and_normalization(tmp_path: Path) -> None:
     assert _normalize_mod_pattern("+112 to maximum Life (implicit)") == "# to maximum life"
+    assert _normalize_mod_pattern("Grants Skill: Level 19 Frostflame (Max Level 20)") == "grants skill: level # frostflame"
     client = PoE2TradeClient(data_dir=tmp_path)
     client._stats_loaded = True
     client._stat_map = {"# to maximum life": "explicit.stat_3299347043"}
+    client._stat_by_group = {("explicit", "# to maximum life"): "explicit.stat_3299347043"}
     parsed = parse_poe2_clipboard(
         "Item Class: Rings\nRarity: Rare\nTest Band\nGold Ring\n--------\n+100 to maximum Life\n"
     )
     assert parsed is not None
     payload = client.build_search_payload(parsed)
-    assert payload["query"]["type"] == "Gold Ring"
+    assert payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"] == "accessory.ring"
+    assert payload["query"]["filters"]["trade_filters"]["filters"]["collapse"]["option"] == "true"
+    assert payload["query"]["status"]["option"] == "securable"
     filters = payload["query"]["stats"][0]["filters"]
     assert filters[0]["id"] == "explicit.stat_3299347043"
     assert filters[0]["value"]["min"] == 80
+
+
+def test_blueflame_bracers_granted_skill_live_trade2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cat = _sample_catalog(tmp_path)
+    # Add generic poe.ninja 1 ex floor price for Blueflame Bracers
+    cat.entries.append(
+        PriceEntry(
+            item_id="blueflame-bracers",
+            name="Blueflame Bracers",
+            base_type="Goldcast Cuffs",
+            category="UniqueArmours",
+            exalted_value=1.0,
+            divine_value=1.0 / 345.0,
+            listing_count=400,
+        )
+    )
+    cat._rebuild_indices()
+
+    raw = """Item Class: Gloves
+Rarity: Unique
+Blueflame Bracers
+Goldcast Cuffs
+--------
+Quality: +20% (augmented)
+Armour: 131 (augmented)
+Energy Shield: 40 (augmented)
+--------
+Requirements:
+Level: 33
+Str: 24
+Int: 24
+--------
+Sockets: S S S
+--------
+Item Level: 82
+--------
++13% to Chaos Resistance (implicit)
+--------
+Grants Skill: Level 19 Frostflame (Max Level 20)
+--------
+122% increased Armour and Energy Shield
+100% of Fire Damage Converted to Cold Damage
++30% to Fire Resistance
++21% to Cold Resistance
+Cold Damage from Hits also Contributes to Flammability and Ignite Magnitudes
+--------
+Corrupted
+--------
+The secret was lost with its maker.
+"""
+    parsed = parse_poe2_clipboard(raw)
+    assert parsed is not None
+    assert parsed.rarity == "Unique"
+    assert parsed.name == "Blueflame Bracers"
+    assert parsed.base_type == "Goldcast Cuffs"
+    assert parsed.sockets == 3
+    assert parsed.corrupted is True
+    assert parsed.properties.get("Energy Shield") == "40"
+    assert parsed.granted_skills == [("Frostflame", 20)]
+    assert parsed.implicit_mods == ["+13% to Chaos Resistance (implicit)"]
+
+    client = PoE2TradeClient(data_dir=tmp_path)
+    client._stats_loaded = True
+    client._leagues_loaded = True
+    client._ingest_stats_payload(
+        {
+            "result": [
+                {
+                    "id": "skill",
+                    "entries": [
+                        {"id": "skill.frostflame_reservation", "text": "Grants Skill: Level # Frostflame"}
+                    ],
+                },
+                {
+                    "id": "implicit",
+                    "entries": [
+                        {"id": "implicit.stat_2923486259", "text": "#% to Chaos Resistance"}
+                    ],
+                },
+            ]
+        }
+    )
+
+    cands = client.build_search_candidates(parsed)
+    assert len(cands) >= 3
+    tier1_q = cands[0][0]["query"]
+    assert tier1_q["name"] == "Blueflame Bracers"
+    assert tier1_q["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"] == 3
+    assert tier1_q["filters"]["misc_filters"]["filters"]["corrupted"]["option"] == "true"
+    t1_ids = {f["id"]: f for f in tier1_q["stats"][0]["filters"]}
+    assert t1_ids["skill.frostflame_reservation"]["value"]["min"] == 20
+    assert "implicit.stat_2923486259" in t1_ids
+
+    # Simulate Tier 1 returning 0 exact matches (very rare implicit+3-socket combo) and Tier 2 returning 22 matches at 30d+
+    call_count = {"post": 0}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> dict:
+            return self._payload
+
+    def _fake_post(url: str, json: dict, timeout: float = 5.0):
+        call_count["post"] += 1
+        if call_count["post"] == 1:
+            return _FakeResp(200, {"id": "q_empty", "result": [], "total": 0})
+        return _FakeResp(200, {"id": "q_lv20", "result": ["id1", "id2", "id3", "id4"], "total": 22})
+
+    def _fake_get(url: str, params=None, timeout: float = 5.0):
+        return _FakeResp(
+            200,
+            {
+                "result": [
+                    {"listing": {"account": {"name": "a1"}, "price": {"amount": 28, "currency": "divine"}}},
+                    {"listing": {"account": {"name": "a2"}, "price": {"amount": 30, "currency": "divine"}}},
+                    {"listing": {"account": {"name": "a3"}, "price": {"amount": 30, "currency": "divine"}}},
+                    {"listing": {"account": {"name": "a4"}, "price": {"amount": 35, "currency": "divine"}}},
+                ]
+            },
+        )
+
+    monkeypatch.setattr(client.session, "post", _fake_post)
+    monkeypatch.setattr(client.session, "get", _fake_get)
+
+    res = price_clipboard_item(raw, cat, 500, 500, trade_client=client, use_live_trade=True)
+    assert res is not None
+    assert res.tier == "divine"
+    assert res.source == "PoE 2 Trade Oficial"
+    assert "30.0d" in res.price_label
+    assert any("Lv20+ Frostflame" in tag for tag in res.filter_tags)
+    assert res.base_floor_label == "1.0 ex"
+    assert "q_lv20" in res.trade_url
+
+    # Also verify honest fallback labeling when live Trade2 is offline / disabled
+    res_offline = price_clipboard_item(raw, cat, 500, 500, trade_client=client, use_live_trade=False)
+    assert res_offline is not None
+    assert "(base)" in res_offline.price_label
+    assert "?q=" in res_offline.trade_url
+    assert any("base" in n.lower() for n in res_offline.notes)
 
 
 def test_session_tracker_and_divine_alerts(tmp_path: Path) -> None:

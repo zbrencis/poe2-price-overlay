@@ -101,14 +101,44 @@ _PROP_KEY_MAP: dict[str, str] = {
 }
 
 
+_MOD_TAG_SUFFIX_RE = re.compile(
+    r"\s*\((?:implicit|implícito|implicito|enchant|encantamiento|rune|runa|fractured|fracturado|desecrated|crafted|scourge)\)\s*$",
+    flags=re.I,
+)
+_GRANTS_SKILL_RE = re.compile(
+    r"^(?:grants\s+skill|otorga\s+la\s+habilidad)\s*:\s*(?:(?:level|nivel)\s*(\d+)\s+)?(.+?)(?:\s*\((?:max\s+level|nivel\s+m[aá]ximo)\s*(\d+)\))?\s*$",
+    flags=re.I,
+)
+_BUILTIN_SKIP_SKILLS = {"parry", "raise shield", "spear throw"}
+
+
+def _parse_granted_skill_line(line: str) -> Optional[tuple[str, int]]:
+    """Extract (skill_name, trade_level) from 'Grants Skill: Level 19 Frostflame (Max Level 20)'."""
+    m = _GRANTS_SKILL_RE.match(line.strip())
+    if not m:
+        return None
+    cur_lvl = int(m.group(1)) if m.group(1) else 0
+    skill_name = re.sub(r"\s*\([^)]*\)\s*$", "", m.group(2)).strip()
+    max_lvl = int(m.group(3)) if m.group(3) else 0
+    if not skill_name or skill_name.lower() in _BUILTIN_SKIP_SKILLS:
+        return None
+    # In PoE 2, Trade indexes items by their full/max granted skill level even if scaled down on character
+    trade_level = max(cur_lvl, max_lvl)
+    return (skill_name, trade_level)
+
+
 def parse_poe2_clipboard(raw_text: str) -> Optional[ParsedClipboardItem]:
-    """Parse PoE 2 item text copied via Ctrl+C in English or Spanish."""
+    """Parse PoE 2 item text copied via Ctrl+C or Ctrl+Alt+C in English or Spanish."""
     if not raw_text or ("Rarity:" not in raw_text and "Rareza:" not in raw_text):
         return None
 
     text = raw_text.replace("\r\n", "\n").strip()
     sections = [
-        [ln.strip() for ln in sec.strip().splitlines() if ln.strip()]
+        [
+            ln.strip()
+            for ln in sec.strip().splitlines()
+            if ln.strip() and not (ln.strip().startswith("{") and ln.strip().endswith("}"))
+        ]
         for sec in text.split(_SECTION_SEP)
     ]
     sections = [s for s in sections if s]
@@ -139,7 +169,7 @@ def parse_poe2_clipboard(raw_text: str) -> Optional[ParsedClipboardItem]:
 
     # Parse remaining sections
     mod_sections: list[list[str]] = []
-    for sec in sections[1:]:
+    for idx, sec in enumerate(sections[1:], start=1):
         first = sec[0]
         first_low = first.lower()
 
@@ -151,6 +181,15 @@ def parse_poe2_clipboard(raw_text: str) -> Optional[ParsedClipboardItem]:
         if len(sec) == 1 and first_low in {"unidentified", "sin identificar"}:
             item.unidentified = True
             continue
+        if len(sec) == 1 and first_low in {
+            "mirrored",
+            "split",
+            "sanctified",
+            "unmodifiable",
+            "not cultivated vaal unique",
+            "cultivated vaal unique",
+        }:
+            continue
         if first_low.startswith(("item level:", "nivel de objeto:")):
             m = _NUM_RE.search(first)
             if m:
@@ -158,9 +197,11 @@ def parse_poe2_clipboard(raw_text: str) -> Optional[ParsedClipboardItem]:
             continue
         if first_low.startswith(("sockets:", "engarces:")):
             sock_str = first.split(":", 1)[1].strip()
-            item.sockets = len(sock_str.split())
+            # PoE 2 rune sockets appear as e.g. "S S S" (or "S S")
+            tokens = re.findall(r"[SRGBWA]", sock_str.upper())
+            item.sockets = len(tokens) if tokens else len(sock_str.split())
             continue
-        if first_low.startswith(("note:", "nota:", "place into", "coloca esto")):
+        if first_low.startswith(("note:", "nota:", "place into", "coloca esto", "right click", "clic derecho")):
             continue
 
         # Detect Ritual Tribute cost line (e.g. "Tribute: 3,450" or "Cost: 2,800 Tribute" or "Tributo: 3,450")
@@ -175,10 +216,15 @@ def parse_poe2_clipboard(raw_text: str) -> Optional[ParsedClipboardItem]:
         if tribute_found and len(sec) <= 2:
             continue
 
-        # Properties section
+        # Properties section (handles "(augmented)" / "(unmet)" annotations cleanly)
         is_prop_section = False
+        non_prop_lines: list[str] = []
         for line in sec:
             llow = line.lower()
+            gs = _parse_granted_skill_line(line)
+            if gs is not None:
+                item.granted_skills.append(gs)
+                continue
             if llow.startswith(("stack size:", "tamaño de pila:", "tamano de pila:")):
                 m = re.search(r":\s*([\d,.]+)", line)
                 if m:
@@ -189,28 +235,43 @@ def parse_poe2_clipboard(raw_text: str) -> Optional[ParsedClipboardItem]:
                 if m:
                     item.quality = int(float(m.group(0)))
                 is_prop_section = True
-            elif ":" in line and not line.endswith(")"):
+            elif ":" in line and not _MOD_TAG_SUFFIX_RE.search(line):
                 key, val = line.split(":", 1)
                 canon = _PROP_KEY_MAP.get(key.strip().lower())
                 if canon:
-                    item.properties[canon] = val.strip()
+                    clean_val = re.sub(r"\s*\((?:augmented|unmet|aumentado)\)\s*", "", val, flags=re.I).strip()
+                    item.properties[canon] = clean_val
                     is_prop_section = True
+                else:
+                    non_prop_lines.append(line)
+            else:
+                non_prop_lines.append(line)
 
-        if is_prop_section:
+        if not non_prop_lines:
+            continue
+        sec_to_classify = non_prop_lines
+
+        # Skip flavour text on Uniques (always last section with no numbers and not tagged mods)
+        if (
+            item.rarity == "Unique"
+            and idx == len(sections) - 1
+            and not any(_NUM_RE.search(l) for l in sec_to_classify)
+            and not any(_MOD_TAG_SUFFIX_RE.search(l) for l in sec_to_classify)
+        ):
             continue
 
-        # Skip flavour text on Uniques
-        if item.rarity == "Unique" and sec == sections[-1] and not any(_NUM_RE.search(l) for l in sec):
-            continue
+        remaining = sec_to_classify
 
-        if all(tag in l.lower() for l in sec for tag in () if False):
-            pass
-        if all(any(t in l.lower() for t in ("(enchant)", "(encantamiento)", "(rune)", "(runa)")) for l in sec):
-            item.enchant_mods.extend(sec)
-        elif all(any(t in l.lower() for t in ("(implicit)", "(implícito)", "(implicito)")) for l in sec):
-            item.implicit_mods.extend(sec)
+        if all(any(t in l.lower() for t in ("(rune)", "(runa)")) for l in remaining):
+            item.rune_mods.extend(remaining)
+        elif all(any(t in l.lower() for t in ("(enchant)", "(encantamiento)")) for l in remaining):
+            item.enchant_mods.extend(remaining)
+        elif all(any(t in l.lower() for t in ("(implicit)", "(implícito)", "(implicito)")) for l in remaining):
+            item.implicit_mods.extend(remaining)
+        elif all(any(t in l.lower() for t in ("(fractured)", "(fracturado)")) for l in remaining):
+            item.fractured_mods.extend(remaining)
         else:
-            mod_sections.append(sec)
+            mod_sections.append(remaining)
 
     if mod_sections:
         for block in mod_sections:
@@ -218,8 +279,12 @@ def parse_poe2_clipboard(raw_text: str) -> Optional[ParsedClipboardItem]:
                 llow = line.lower()
                 if "(implicit)" in llow or "(implícito)" in llow or "(implicito)" in llow:
                     item.implicit_mods.append(line)
-                elif any(t in llow for t in ("(enchant)", "(encantamiento)", "(rune)", "(runa)")):
+                elif "(rune)" in llow or "(runa)" in llow:
+                    item.rune_mods.append(line)
+                elif "(enchant)" in llow or "(encantamiento)" in llow:
                     item.enchant_mods.append(line)
+                elif "(fractured)" in llow or "(fracturado)" in llow:
+                    item.fractured_mods.append(line)
                 else:
                     item.explicit_mods.append(line)
 
@@ -244,7 +309,7 @@ def _evaluate_rare_item(item: ParsedClipboardItem, ex_per_div: float) -> tuple[f
     """Heuristic PoE 2 Rare/Magic gear valuation (English & Spanish mods)."""
     score = 0.0
     notes: list[str] = []
-    all_mods = item.implicit_mods + item.explicit_mods + item.enchant_mods
+    all_mods = item.implicit_mods + item.explicit_mods + item.fractured_mods + item.enchant_mods
 
     total_res = 0.0
     chaos_res = 0.0
@@ -433,6 +498,17 @@ def build_trade2_url(item: ParsedClipboardItem, league: str) -> str:
     return f"https://www.pathofexile.com/trade2/search/poe2/{league_q}"
 
 
+def _unique_feature_tags(item: ParsedClipboardItem) -> list[str]:
+    tags: list[str] = []
+    for skill_name, lvl in item.granted_skills[:2]:
+        tags.append(f"Lv{lvl} {skill_name}" if lvl > 0 else skill_name)
+    if item.sockets >= 2:
+        tags.append(f"{item.sockets} Sockets")
+    if item.corrupted:
+        tags.append("Corrupted")
+    return tags
+
+
 def price_clipboard_item(
     raw_text: str,
     catalog: PriceCatalog,
@@ -442,7 +518,7 @@ def price_clipboard_item(
     trade_client: Optional[PoE2TradeClient] = None,
     use_live_trade: bool = False,
 ) -> Optional[ClipboardPriceResult]:
-    """Parse copied PoE 2 item text (EN/ES) and compute estimated price + optional live Trade2 lookup."""
+    """Parse copied PoE 2 item text (EN/ES) and compute estimated price + live Trade2 lookup for Uniques & Rares."""
     item = parse_poe2_clipboard(raw_text)
     if item is None:
         return None
@@ -458,8 +534,93 @@ def price_clipboard_item(
             return ratio
         return None
 
-    # 1. Direct market catalog lookup (Currency, Omens, Runes, Fragments, Uniques, Tablets, Gems)
-    if item.rarity in {"Currency", "Unique", "Gem"} or item.rarity == "Normal" or item.item_class in {
+    # 1. Uniques: ALWAYS prefer live official PoE 2 Trade2 (respects Granted Skill Level, Sockets, Corrupted Implicits)
+    if item.rarity == "Unique":
+        base_entry = catalog.lookup_by_name(
+            name=lookup_name,
+            base_type=lookup_base,
+            corrupted=True if item.corrupted else None,
+        )
+        base_floor_lbl = ""
+        if base_entry is not None:
+            base_floor_lbl, _ = format_price(
+                base_entry.exalted_value,
+                base_entry.divine_value,
+                display_unit=display_unit,
+            )
+
+        quote = None
+        if use_live_trade and trade_client is not None and item.locale == "en":
+            quote = trade_client.search_item_prices(item, catalog.league, catalog.rates)
+        elif trade_client is not None and item.locale == "en":
+            # Even when live queries are disabled, build a pre-filtered Trade2 URL for 1-click browser check
+            trade_url = trade_client.build_prefiltered_url(item, catalog.league)
+
+        if quote is not None and quote.search_url:
+            trade_url = quote.search_url
+
+        if quote is not None and quote.median_exalted is not None:
+            med_ex = quote.median_exalted
+            med_div = med_ex / max(1.0, catalog.rates.exalted_per_divine)
+            label, tier = format_price(med_ex, med_div, display_unit=display_unit)
+            status_txt = "Buyout" if quote.status_option == "securable" else "Online"
+            notes = [f"{status_txt} · {quote.total_matches} ofertas"]
+            if quote.sample_prices:
+                notes.append("Top: " + ", ".join(quote.sample_prices[:4]))
+            ratio = _attach_tribute_note(notes, med_ex)
+            return ClipboardPriceResult(
+                item=item,
+                screen_x=screen_x,
+                screen_y=screen_y,
+                exalted_value=med_ex,
+                divine_value=med_div,
+                price_label=f"~{label} (Trade2)",
+                tier=tier,
+                source="PoE 2 Trade Oficial",
+                notes=notes,
+                filter_tags=quote.applied_filters or _unique_feature_tags(item),
+                base_floor_label=base_floor_lbl,
+                trade_url=trade_url,
+                matched_entry=base_entry,
+                trade_quote=quote,
+                exalted_per_1k_tribute=ratio,
+            )
+
+        # Fallback to poe.ninja floor price, labeled HONESTLY when special rolls/skills exist
+        feature_tags = _unique_feature_tags(item)
+        if base_entry is not None:
+            total_ex = base_entry.exalted_value * max(1, item.stack_size)
+            total_div = base_entry.divine_value * max(1, item.stack_size)
+            label, tier = format_price(total_ex, total_div, display_unit=display_unit)
+            has_special = bool(item.granted_skills or item.sockets >= 2 or item.corrupted)
+            notes = []
+            if has_special:
+                notes.append("Solo precio base (sin skills/rolls) — revisa Trade2")
+            if quote is not None and quote.error_reason:
+                notes.append(f"Trade2: {quote.error_reason}")
+            elif base_entry.listing_count:
+                notes.append(f"{base_entry.listing_count} listings base")
+            ratio = _attach_tribute_note(notes, total_ex)
+            return ClipboardPriceResult(
+                item=item,
+                screen_x=screen_x,
+                screen_y=screen_y,
+                exalted_value=total_ex,
+                divine_value=total_div,
+                price_label=f"{label} (base)" if has_special else label,
+                tier=tier,
+                source=f"{base_entry.source} (base)" if has_special else base_entry.source,
+                notes=notes,
+                filter_tags=feature_tags,
+                base_floor_label=base_floor_lbl,
+                trade_url=trade_url,
+                matched_entry=base_entry,
+                trade_quote=quote,
+                exalted_per_1k_tribute=ratio,
+            )
+
+    # 2. Direct market catalog lookup (Currency, Omens, Runes, Fragments, Tablets, Gems)
+    if item.rarity in {"Currency", "Gem"} or item.rarity == "Normal" or item.item_class in {
         "Stackable Currency",
         "Objetos monetarios apilables",
         "Omen",
@@ -482,7 +643,7 @@ def price_clipboard_item(
             total_ex = entry.exalted_value * max(1, item.stack_size)
             total_div = entry.divine_value * max(1, item.stack_size)
             label, tier = format_price(total_ex, total_div, display_unit=display_unit)
-            notes: list[str] = []
+            notes = []
             if item.stack_size > 1:
                 unit_lbl, _ = format_price(entry.exalted_value, entry.divine_value, display_unit=display_unit)
                 notes.append(f"×{item.stack_size} ({unit_lbl} c/u)")
@@ -506,11 +667,13 @@ def price_clipboard_item(
                 exalted_per_1k_tribute=ratio,
             )
 
-    # 2. Rare / Magic: try live official PoE 2 Trade API first (when enabled), fallback to local mod evaluator
+    # 3. Rare / Magic: try live official PoE 2 Trade API first (when enabled), fallback to local mod evaluator
     if item.rarity in {"Rare", "Magic"}:
         quote = None
         if use_live_trade and trade_client is not None and item.rarity == "Rare" and item.locale == "en":
             quote = trade_client.search_item_prices(item, catalog.league, catalog.rates)
+        elif trade_client is not None and item.rarity == "Rare" and item.locale == "en":
+            trade_url = trade_client.build_prefiltered_url(item, catalog.league)
 
         if quote is not None and quote.search_url:
             trade_url = quote.search_url
@@ -519,9 +682,10 @@ def price_clipboard_item(
             med_ex = quote.median_exalted
             med_div = med_ex / max(1.0, catalog.rates.exalted_per_divine)
             label, tier = format_price(med_ex, med_div, display_unit=display_unit)
-            notes = [f"Trade2 ({quote.total_matches} ofertas)"]
+            status_txt = "Buyout" if quote.status_option == "securable" else "Online"
+            notes = [f"{status_txt} · {quote.total_matches} ofertas"]
             if quote.sample_prices:
-                notes.append("Top: " + ", ".join(quote.sample_prices[:3]))
+                notes.append("Top: " + ", ".join(quote.sample_prices[:4]))
             ratio = _attach_tribute_note(notes, med_ex)
             return ClipboardPriceResult(
                 item=item,
@@ -533,6 +697,7 @@ def price_clipboard_item(
                 tier=tier,
                 source="PoE 2 Trade Oficial",
                 notes=notes,
+                filter_tags=quote.applied_filters,
                 trade_url=trade_url,
                 trade_quote=quote,
                 exalted_per_1k_tribute=ratio,
@@ -542,6 +707,8 @@ def price_clipboard_item(
         est_div = est_ex / max(1.0, catalog.rates.exalted_per_divine)
         if item.corrupted:
             notes.append("Corrupted")
+        if quote is not None and quote.error_reason:
+            notes.append(f"Trade2: {quote.error_reason}")
         ratio = _attach_tribute_note(notes, est_ex)
         return ClipboardPriceResult(
             item=item,
@@ -553,12 +720,13 @@ def price_clipboard_item(
             tier=tier,
             source="Estimador de Mods PoE2",
             notes=notes,
+            filter_tags=quote.applied_filters if quote is not None else [],
             trade_url=trade_url,
             trade_quote=quote,
             exalted_per_1k_tribute=ratio,
         )
 
-    # 3. Fallback by base_type
+    # 4. Fallback by base_type
     entry = catalog.lookup_by_name(name=lookup_name, base_type=lookup_base)
     if entry is not None:
         total_ex = entry.exalted_value * max(1, item.stack_size)

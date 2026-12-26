@@ -37,7 +37,7 @@ from PyQt6.QtWidgets import (
 
 from .. import __version__
 from ..alerts import find_divine_jackpots, play_divine_chime
-from ..clipboard_parser import price_clipboard_item
+from ..clipboard_parser import parse_poe2_clipboard, price_clipboard_item
 from ..config import OverlayConfig
 from ..grid_detector import compute_zone_signature, is_panel_open
 from ..hotkeys import GlobalHotkeyManager, SENTINEL_TEXT, trigger_copy_and_read_clipboard
@@ -151,9 +151,18 @@ class _PriceLoaderThread(QThread):
     finished_ok = pyqtSignal(object, object, list)
     failed = pyqtSignal(str)
 
-    def __init__(self, client: PricingClient, league: str, source: str, force: bool, ttl: int) -> None:
+    def __init__(
+        self,
+        client: PricingClient,
+        trade_client: PoE2TradeClient,
+        league: str,
+        source: str,
+        force: bool,
+        ttl: int,
+    ) -> None:
         super().__init__()
         self.client = client
+        self.trade_client = trade_client
         self.league = league
         self.source = source
         self.force = force
@@ -171,12 +180,60 @@ class _PriceLoaderThread(QThread):
                 progress_cb=self.status.emit,
             )
             self.client.ensure_icons(catalog, min_exalted=0.0, progress_cb=self.status.emit)
-            self.status.emit("Indexando plantillas visuales de íconos...")
+            self.status.emit("Indexando plantillas visuales y estadísticas de PoE 2 Trade...")
+            try:
+                self.trade_client._ensure_stats_loaded()
+                self.trade_client._ensure_leagues_loaded()
+            except Exception:
+                pass
             scanner = GridItemScanner(catalog, min_catalog_exalted=0.0)
             self.finished_ok.emit(catalog, scanner, leagues)
         except Exception as exc:
             logger.exception("Price loader failed")
             self.failed.emit(str(exc))
+
+
+class _HoverPriceThread(QThread):
+    """Runs live Trade2 hover pricing in the background so F8 / Ctrl+C never freezes the UI."""
+
+    finished_quote = pyqtSignal(int, object)  # (req_id, Optional[ClipboardPriceResult])
+
+    def __init__(
+        self,
+        req_id: int,
+        raw_text: str,
+        catalog: PriceCatalog,
+        cx: int,
+        cy: int,
+        display_unit: str,
+        trade_client: PoE2TradeClient,
+        use_live_trade: bool,
+    ) -> None:
+        super().__init__()
+        self.req_id = req_id
+        self.raw_text = raw_text
+        self.catalog = catalog
+        self.cx = cx
+        self.cy = cy
+        self.display_unit = display_unit
+        self.trade_client = trade_client
+        self.use_live_trade = use_live_trade
+
+    def run(self) -> None:
+        try:
+            res = price_clipboard_item(
+                raw_text=self.raw_text,
+                catalog=self.catalog,
+                screen_x=self.cx,
+                screen_y=self.cy,
+                display_unit=self.display_unit,
+                trade_client=self.trade_client,
+                use_live_trade=self.use_live_trade,
+            )
+            self.finished_quote.emit(self.req_id, res)
+        except Exception:
+            logger.exception("Hover price thread failed")
+            self.finished_quote.emit(self.req_id, None)
 
 
 class _UpdateCheckThread(QThread):
@@ -227,6 +284,8 @@ class ControlPanelWindow(QMainWindow):
         self.catalog: Optional[PriceCatalog] = None
         self.scanner: Optional[GridItemScanner] = None
         self._loader: Optional[_PriceLoaderThread] = None
+        self._hover_req_id: int = 0
+        self._hover_threads: list[_HoverPriceThread] = []
         self._update_checker: Optional[_UpdateCheckThread] = None
         self._update_downloader: Optional[_UpdateDownloadThread] = None
         self._pending_update: Optional[UpdateInfo] = None
@@ -404,7 +463,7 @@ class ControlPanelWindow(QMainWindow):
         self.stacks_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.stacks_cb)
 
-        self.live_trade_cb = QCheckBox("Búsqueda en vivo en PoE 2 Trade para ítems Raros (F8 / Ctrl+C)")
+        self.live_trade_cb = QCheckBox("Búsqueda en vivo en PoE 2 Trade para Uniques y Raros (F8 / Ctrl+C)")
         self.live_trade_cb.setChecked(self.config.live_trade_for_rares)
         self.live_trade_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.live_trade_cb)
@@ -613,6 +672,7 @@ class ControlPanelWindow(QMainWindow):
         self.status_label.setText("Actualizando precios e íconos de PoE 2...")
         self._loader = _PriceLoaderThread(
             client=self.client,
+            trade_client=self.trade_client,
             league=self.config.league,
             source=self.config.price_source,
             force=force,
@@ -850,21 +910,83 @@ class ControlPanelWindow(QMainWindow):
     def _price_and_show_hover_text(self, raw: str, cx: int, cy: int) -> None:
         if self.catalog is None:
             return
-        res: Optional[ClipboardPriceResult] = price_clipboard_item(
-            raw_text=raw,
-            catalog=self.catalog,
-            screen_x=cx,
-            screen_y=cy,
-            display_unit=self.config.display_unit,
-            trade_client=self.trade_client,
-            use_live_trade=self.config.live_trade_for_rares,
-        )
-        if res is None:
+        parsed = parse_poe2_clipboard(raw)
+        if parsed is None:
             self.overlay.show_toast("El portapapeles no contiene un ítem válido de PoE 2")
             return
 
+        needs_live_trade = (
+            self.config.live_trade_for_rares
+            and parsed.locale == "en"
+            and parsed.rarity in {"Unique", "Rare"}
+        )
+
+        self._hover_req_id += 1
+        req_id = self._hover_req_id
+
+        if not needs_live_trade:
+            res: Optional[ClipboardPriceResult] = price_clipboard_item(
+                raw_text=raw,
+                catalog=self.catalog,
+                screen_x=cx,
+                screen_y=cy,
+                display_unit=self.config.display_unit,
+                trade_client=self.trade_client,
+                use_live_trade=False,
+            )
+            if res is not None:
+                self._apply_hover_result(res)
+            return
+
+        # Show instant non-blocking loading card while querying live official PoE 2 Trade2
+        preview_tags: list[str] = []
+        for sk_name, sk_lvl in parsed.granted_skills[:2]:
+            preview_tags.append(f"Lv{sk_lvl}+ {sk_name}" if sk_lvl > 0 else sk_name)
+        if parsed.sockets >= 2:
+            preview_tags.append(f"{parsed.sockets} Sockets")
+        if parsed.corrupted:
+            preview_tags.append("Corrupted")
+
+        loading_card = ClipboardPriceResult(
+            item=parsed,
+            screen_x=cx,
+            screen_y=cy,
+            price_label="Consultando PoE 2 Trade...",
+            tier="mid",
+            source="PoE 2 Trade Oficial",
+            notes=["Buscando ofertas exactas en el mercado en vivo..."],
+            filter_tags=preview_tags,
+            is_loading=True,
+        )
+        self.overlay.set_hover_result(loading_card, auto_hide_ms=10000)
+
+        # Clean up finished worker threads
+        self._hover_threads = [t for t in self._hover_threads if t.isRunning()]
+        worker = _HoverPriceThread(
+            req_id=req_id,
+            raw_text=raw,
+            catalog=self.catalog,
+            cx=cx,
+            cy=cy,
+            display_unit=self.config.display_unit,
+            trade_client=self.trade_client,
+            use_live_trade=True,
+        )
+        worker.finished_quote.connect(self._on_hover_quote_ready)
+        self._hover_threads.append(worker)
+        worker.start()
+
+    def _on_hover_quote_ready(self, req_id: int, res: Optional[ClipboardPriceResult]) -> None:
+        if req_id != self._hover_req_id:
+            return
+        if res is None:
+            self.overlay.clear_hover_result()
+            return
+        self._apply_hover_result(res)
+
+    def _apply_hover_result(self, res: ClipboardPriceResult) -> None:
         self._last_trade_url = res.trade_url
-        self.overlay.set_hover_result(res)
+        self.overlay.set_hover_result(res, auto_hide_ms=11000)
         self.status_label.setText(f"Hover: {res.item.display_name} -> {res.price_label}")
 
     def _start_calibrate_zone(self, name: str, cols: int, rows: int, zone_type: str) -> None:

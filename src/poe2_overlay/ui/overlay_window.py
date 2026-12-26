@@ -285,6 +285,8 @@ class PriceOverlayWindow(QWidget):
         fm = QFontMetrics(price_font)
 
         pill_text = price_text if (det.stack_size <= 1 or compact) else f"{price_text} ×{det.stack_size}"
+        if det.entry.category.startswith("Unique") and not compact and not pill_text.endswith("+"):
+            pill_text = f"{pill_text}+"
         pw = min(max(fm.horizontalAdvance(pill_text) + 10, 30 if compact else 38), max(sw + 22, 74))
         ph = fm.height() + 4
         px = int(sx + (sw - pw) / 2)
@@ -342,28 +344,40 @@ class PriceOverlayWindow(QWidget):
 
     def _draw_hover_card(self, painter: QPainter, res: ClipboardPriceResult) -> None:
         _, border_hex, text_hex, _ = TIER_COLORS.get(res.tier, TIER_COLORS["low"])
+        if res.is_loading:
+            border_hex = "#C9A25B"
+            text_hex = "#FDE68A"
         title_color = QColor(RARITY_COLORS.get(res.item.rarity, "#E5E7EB"))
 
         title_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
         price_font = QFont("Segoe UI", 13, QFont.Weight.ExtraBold)
+        filter_font = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
         note_font = QFont("Segoe UI", 8)
 
         tfm = QFontMetrics(title_font)
         pfm = QFontMetrics(price_font)
+        ffm = QFontMetrics(filter_font)
         nfm = QFontMetrics(note_font)
 
         title = res.item.display_name
+        filter_line = "Filtros: " + " · ".join(res.filter_tags) if res.filter_tags else ""
         notes_line = " · ".join(res.notes) if res.notes else f"{res.item.rarity} · {res.source}"
-        footer_line = f"{res.source}  ·  ESC para cerrar"
+        if res.base_floor_label and res.source == "PoE 2 Trade Oficial":
+            footer_line = f"{res.source} · Base ninja: {res.base_floor_label} · ESC cerrar"
+        else:
+            footer_line = f"{res.source}  ·  ESC para cerrar"
 
         w = max(
             tfm.horizontalAdvance(title) + 26,
             pfm.horizontalAdvance(res.price_label) + 26,
+            ffm.horizontalAdvance(filter_line) + 26 if filter_line else 0,
             nfm.horizontalAdvance(notes_line) + 26,
-            220,
+            nfm.horizontalAdvance(footer_line) + 26,
+            245,
         )
-        w = min(w, 410)
-        h = tfm.height() + pfm.height() + nfm.height() * 2 + 30
+        w = min(w, 460)
+        extra_filter_h = (ffm.height() + 4) if filter_line else 0
+        h = tfm.height() + pfm.height() + extra_filter_h + nfm.height() * 2 + 32
 
         lx = self._to_logical(res.screen_x) - self.x()
         ly = self._to_logical(res.screen_y) - self.y()
@@ -373,7 +387,7 @@ class PriceOverlayWindow(QWidget):
             gy = min(self.height() - h - 12, ly + 24)
 
         card_bg = QColor("#0B0F19")
-        card_bg.setAlpha(int(244 * self.badge_opacity))
+        card_bg.setAlpha(int(246 * self.badge_opacity))
         border_col = QColor(border_hex)
 
         path = QPainterPath()
@@ -397,6 +411,16 @@ class PriceOverlayWindow(QWidget):
         painter.drawText(QRect(gx + 12, y, w - 24, pfm.height()), Qt.AlignmentFlag.AlignLeft, res.price_label)
         y += pfm.height() + 4
 
+        if filter_line:
+            painter.setFont(filter_font)
+            painter.setPen(QColor("#FBBF24"))
+            painter.drawText(
+                QRect(gx + 12, y, w - 24, ffm.height()),
+                Qt.AlignmentFlag.AlignLeft,
+                ffm.elidedText(filter_line, Qt.TextElideMode.ElideRight, w - 24),
+            )
+            y += ffm.height() + 4
+
         painter.setFont(note_font)
         painter.setPen(QColor("#CBD5E1"))
         painter.drawText(
@@ -407,7 +431,11 @@ class PriceOverlayWindow(QWidget):
         y += nfm.height() + 3
 
         painter.setPen(QColor("#94A3B8"))
-        painter.drawText(QRect(gx + 12, y, w - 24, nfm.height()), Qt.AlignmentFlag.AlignLeft, footer_line)
+        painter.drawText(
+            QRect(gx + 12, y, w - 24, nfm.height()),
+            Qt.AlignmentFlag.AlignLeft,
+            nfm.elidedText(footer_line, Qt.TextElideMode.ElideRight, w - 24),
+        )
 
     def _draw_jackpot_banner(self, painter: QPainter, text: str) -> None:
         font = QFont("Segoe UI", 12, QFont.Weight.ExtraBold)

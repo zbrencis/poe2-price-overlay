@@ -193,9 +193,12 @@ class ParsedClipboardItem:
     sockets: int = 0
     tribute_cost: Optional[int] = None
     locale: str = "en"  # "en" | "es"
+    granted_skills: list[tuple[str, int]] = field(default_factory=list)  # [(skill_name, trade_level)]
     implicit_mods: list[str] = field(default_factory=list)
     explicit_mods: list[str] = field(default_factory=list)
     enchant_mods: list[str] = field(default_factory=list)
+    rune_mods: list[str] = field(default_factory=list)
+    fractured_mods: list[str] = field(default_factory=list)
     properties: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -214,8 +217,11 @@ class TradeListingQuote:
     min_exalted: Optional[float] = None
     max_exalted: Optional[float] = None
     sample_prices: list[str] = field(default_factory=list)
+    applied_filters: list[str] = field(default_factory=list)
+    status_option: str = ""
     search_url: str = ""
     query_id: str = ""
+    error_reason: str = ""
 
 
 @dataclass
@@ -231,6 +237,9 @@ class ClipboardPriceResult:
     tier: str = "low"  # divine | high | mid | low
     source: str = ""
     notes: list[str] = field(default_factory=list)
+    filter_tags: list[str] = field(default_factory=list)
+    base_floor_label: str = ""
+    is_loading: bool = False
     trade_url: str = ""
     matched_entry: Optional[PriceEntry] = None
     trade_quote: Optional[TradeListingQuote] = None
