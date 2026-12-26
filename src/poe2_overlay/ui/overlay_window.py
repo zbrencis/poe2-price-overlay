@@ -193,6 +193,8 @@ class PriceOverlayWindow(QWidget):
         self._zones = list(zones)
         self._detections = list(detections)
         self._visible_badges = True
+        self._status_toast = ""
+        self._toast_timer.stop()
         if not self.isVisible():
             self.show()
         self.raise_()
@@ -384,19 +386,15 @@ class PriceOverlayWindow(QWidget):
         sw = max(14, self._to_logical(det.screen_w))
         sh = max(14, self._to_logical(det.screen_h))
 
-        if det.is_best_pick:
-            frame_alpha = max(frame_alpha, 235)
-            border_hex = "#FBBF24" if tier != "mirror" else "#E879F9"
-
         if frame_alpha > 0:
-            if tier in ("mirror", "divine") or det.is_best_pick:
+            if tier in ("mirror", "divine"):
                 glow = QColor(border_hex)
                 glow.setAlpha(90)
                 painter.setPen(QPen(glow, 5.0))
                 painter.drawRoundedRect(QRectF(sx + 1.0, sy + 1.0, sw - 2, sh - 2), 5.0, 5.0)
             frame_color = QColor(border_hex)
             frame_color.setAlpha(frame_alpha)
-            pen_w = 2.6 if (tier in ("mirror", "divine") or det.is_best_pick) else (2.0 if tier in ("high", "mid") else 1.2)
+            pen_w = 2.6 if tier in ("mirror", "divine") else (2.0 if tier in ("high", "mid") else 1.2)
             painter.setPen(QPen(frame_color, pen_w))
             painter.drawRoundedRect(QRectF(sx + 1.5, sy + 1.5, sw - 3, sh - 3), 4.0, 4.0)
 
@@ -426,7 +424,7 @@ class PriceOverlayWindow(QWidget):
             bg_top,
             bg_bot,
             border_hex,
-            2.0 if (tier in ("mirror", "divine", "high") or det.is_best_pick) else 1.5,
+            2.0 if tier in ("mirror", "divine", "high") else 1.5,
             int(250 * self.badge_opacity),
         )
 
@@ -455,19 +453,8 @@ class PriceOverlayWindow(QWidget):
             self._fill_gradient_pill(painter, QRectF(stx, sty, stw, sth), 3.5, "#1E293B", "#090D16", "#CBD5E1", 1.1, 240)
             self._draw_shadowed_text(painter, QRect(stx, sty, stw, sth), Qt.AlignmentFlag.AlignCenter, st_txt, "#FFFFFF")
 
-        # Best pick / item name micro-tag at top
-        if det.is_best_pick and not compact:
-            tag_font = QFont("Segoe UI", max(7, int(round(7.5 * self.badge_scale))), QFont.Weight.ExtraBold)
-            painter.setFont(tag_font)
-            tfm = QFontMetrics(tag_font)
-            tag_txt = "★ TOP"
-            tw = tfm.horizontalAdvance(tag_txt) + 12
-            th = tfm.height() + 4
-            tx = int(sx + (sw - tw) / 2)
-            ty = max(2, sy - th // 2)
-            self._fill_gradient_pill(painter, QRectF(tx, ty, tw, th), 4.5, "#B91C1C", "#450A0A", "#FBBF24", 1.4, 248)
-            self._draw_shadowed_text(painter, QRect(tx, ty, tw, th), Qt.AlignmentFlag.AlignCenter, tag_txt, "#FEF08A")
-        elif self.show_item_names and not compact and (det.grid_w >= 2 or tier in ("mirror", "divine", "high")):
+        # Item name micro-tag at top for multi-cell or high-value items
+        if self.show_item_names and not compact and (det.grid_w >= 2 or tier in ("mirror", "divine", "high")):
             name_font = QFont("Segoe UI", max(7, int(round(7.2 * self.badge_scale))), QFont.Weight.Bold)
             painter.setFont(name_font)
             nfm = QFontMetrics(name_font)

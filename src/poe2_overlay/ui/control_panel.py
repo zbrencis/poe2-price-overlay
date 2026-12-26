@@ -238,6 +238,94 @@ class _HoverPriceThread(QThread):
             self.finished_quote.emit(self.req_id, None)
 
 
+class _GridScanThread(QThread):
+    """Runs CV grid scanning off the Qt main thread so F7 never freezes the overlay or control panel."""
+
+    finished_scan = pyqtSignal(int, object, object, object, object, float, bool)
+
+    def __init__(
+        self,
+        req_id: int,
+        scanner: GridItemScanner,
+        screen_bgr: np.ndarray,
+        ox: int,
+        oy: int,
+        zones: list[ScanZone],
+        match_threshold: float,
+        min_exalted: float,
+        check_open: bool,
+        read_stacks: bool,
+        silent_empty: bool,
+    ) -> None:
+        super().__init__()
+        self.req_id = req_id
+        self.scanner = scanner
+        self.screen_bgr = screen_bgr
+        self.ox = ox
+        self.oy = oy
+        self.zones = zones
+        self.match_threshold = match_threshold
+        self.min_exalted = min_exalted
+        self.check_open = check_open
+        self.read_stacks = read_stacks
+        self.silent_empty = silent_empty
+
+    def run(self) -> None:
+        t0 = time.perf_counter()
+        refined_zones: list[ScanZone] = []
+        all_detections: list[DetectedItem] = []
+        active_types: set[str] = set()
+        ritual_sig = None
+
+        try:
+            for zone in self.zones:
+                local_zone = ScanZone(
+                    name=zone.name,
+                    x=zone.x - self.ox,
+                    y=zone.y - self.oy,
+                    width=zone.width,
+                    height=zone.height,
+                    cols=zone.cols,
+                    rows=zone.rows,
+                    enabled=True,
+                    zone_type=zone.zone_type,
+                )
+                rz, dets = self.scanner.scan_zone(
+                    self.screen_bgr,
+                    local_zone,
+                    match_threshold=self.match_threshold,
+                    min_exalted=self.min_exalted,
+                    check_open=self.check_open,
+                    read_stacks=self.read_stacks,
+                    mark_best_pick=False,
+                )
+                if zone.zone_type == "ritual" and dets:
+                    ritual_sig = compute_zone_signature(self.screen_bgr, rz)
+
+                rz.x += self.ox
+                rz.y += self.oy
+                for d in dets:
+                    d.screen_x += self.ox
+                    d.screen_y += self.oy
+                if dets:
+                    refined_zones.append(rz)
+                    all_detections.extend(dets)
+                    active_types.add(zone.zone_type)
+        except Exception:
+            logger.exception("Grid scan worker failed")
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.finished_scan.emit(
+            self.req_id,
+            refined_zones,
+            all_detections,
+            active_types,
+            ritual_sig,
+            elapsed_ms,
+            self.silent_empty,
+        )
+
+
 class _UpdateCheckThread(QThread):
     checked = pyqtSignal(object)  # UpdateInfo
     failed = pyqtSignal(str)
@@ -286,6 +374,9 @@ class ControlPanelWindow(QMainWindow):
         self.catalog: Optional[PriceCatalog] = None
         self.scanner: Optional[GridItemScanner] = None
         self._loader: Optional[_PriceLoaderThread] = None
+        self._scan_req_id: int = 0
+        self._scan_threads: list[_GridScanThread] = []
+        self._scan_in_progress: bool = False
         self._hover_req_id: int = 0
         self._hover_threads: list[_HoverPriceThread] = []
         self._update_checker: Optional[_UpdateCheckThread] = None
@@ -499,7 +590,7 @@ class ControlPanelWindow(QMainWindow):
         self.auto_ctrl_c_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.auto_ctrl_c_cb)
 
-        self.divine_alert_cb = QCheckBox("Alerta sonora y banner para ítems ≥ 1 Divine + marca ★ TOP")
+        self.divine_alert_cb = QCheckBox("Alerta sonora y banner para ítems ≥ 1 Divine")
         self.divine_alert_cb.setChecked(self.config.divine_alert_sound)
         self.divine_alert_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.divine_alert_cb)
@@ -628,6 +719,8 @@ class ControlPanelWindow(QMainWindow):
         self._sig_clear_press.connect(self._handle_clear_press)
 
     def _handle_clear_press(self) -> None:
+        self._scan_req_id += 1
+        self._scan_in_progress = False
         self.overlay.clear_all()
         self.price_popup.hide()
 
@@ -668,7 +761,7 @@ class ControlPanelWindow(QMainWindow):
         self.config.interactive_price_check = self.interactive_popup_cb.isChecked()
         self.config.auto_price_on_ctrl_c = self.auto_ctrl_c_cb.isChecked()
         self.config.divine_alert_sound = self.divine_alert_cb.isChecked()
-        self.config.highlight_best_pick = self.divine_alert_cb.isChecked()
+        self.config.highlight_best_pick = False
         self.config.only_when_poe2_focused = self.poe_only_checkbox.isChecked()
         self.config.save()
 
@@ -760,6 +853,7 @@ class ControlPanelWindow(QMainWindow):
             not self.config.auto_scan_ritual_reroll
             or not self.overlay.has_scan_results
             or "ritual" not in self._active_zone_types
+            or self._scan_in_progress
         ):
             self._last_ritual_sig = None
             self._ritual_closed_streak = 0
@@ -815,6 +909,8 @@ class ControlPanelWindow(QMainWindow):
         if self.config.only_when_poe2_focused and not is_poe2_foreground():
             return
         if not self.config.hold_to_show and self.overlay.has_scan_results:
+            self._scan_req_id += 1
+            self._scan_in_progress = False
             self.overlay.clear_scan_results()
             self._last_ritual_sig = None
             self._active_zone_types.clear()
@@ -823,6 +919,8 @@ class ControlPanelWindow(QMainWindow):
 
     def _handle_scan_release(self) -> None:
         if self.config.hold_to_show:
+            self._scan_req_id += 1
+            self._scan_in_progress = False
             self.overlay.clear_scan_results()
             self._last_ritual_sig = None
             self._active_zone_types.clear()
@@ -839,56 +937,64 @@ class ControlPanelWindow(QMainWindow):
             self.status_label.setText(f"Error capturando pantalla: {exc}")
             return
 
-        refined_zones: list[ScanZone] = []
-        all_detections: list[DetectedItem] = []
-        active_types: set[str] = set()
+        self._scan_req_id += 1
+        req_id = self._scan_req_id
+        self._scan_in_progress = True
+        if not silent_empty:
+            self.overlay.show_toast("Escaneando...", duration_ms=4000)
 
-        for zone in self.config.zones:
-            if not zone.enabled:
-                continue
-            local_zone = ScanZone(
-                name=zone.name,
-                x=zone.x - ox,
-                y=zone.y - oy,
-                width=zone.width,
-                height=zone.height,
-                cols=zone.cols,
-                rows=zone.rows,
-                enabled=True,
-                zone_type=zone.zone_type,
-            )
-            rz, dets = self.scanner.scan_zone(
-                screen_bgr,
-                local_zone,
-                match_threshold=self.config.match_threshold,
-                min_exalted=self.config.min_exalted_to_show,
-                check_open=self.config.auto_detect_open_panels,
-                read_stacks=self.config.read_stack_sizes,
-                mark_best_pick=self.config.highlight_best_pick,
-            )
-            if zone.zone_type == "ritual" and dets:
-                self._last_ritual_sig = compute_zone_signature(screen_bgr, rz)
-                self._ritual_closed_streak = 0
+        enabled_zones = [z for z in self.config.zones if z.enabled]
+        self._scan_threads = [t for t in self._scan_threads if t.isRunning()]
+        worker = _GridScanThread(
+            req_id=req_id,
+            scanner=self.scanner,
+            screen_bgr=screen_bgr,
+            ox=ox,
+            oy=oy,
+            zones=enabled_zones,
+            match_threshold=self.config.match_threshold,
+            min_exalted=self.config.min_exalted_to_show,
+            check_open=self.config.auto_detect_open_panels,
+            read_stacks=self.config.read_stack_sizes,
+            silent_empty=silent_empty,
+        )
+        worker.finished_scan.connect(self._on_grid_scan_finished)
+        self._scan_threads.append(worker)
+        worker.start()
 
-            rz.x += ox
-            rz.y += oy
-            for d in dets:
-                d.screen_x += ox
-                d.screen_y += oy
-            if dets:
-                refined_zones.append(rz)
-                all_detections.extend(dets)
-                active_types.add(zone.zone_type)
-                rec = self.tracker.record_scan(rz.name, dets)
-                if rec is not None:
-                    self._refresh_session_ui()
+    def _on_grid_scan_finished(
+        self,
+        req_id: int,
+        refined_zones: list[ScanZone],
+        all_detections: list[DetectedItem],
+        active_types: set[str],
+        ritual_sig: object,
+        elapsed_ms: float,
+        silent_empty: bool,
+    ) -> None:
+        if req_id != self._scan_req_id:
+            return
+        self._scan_in_progress = False
+        if ritual_sig is not None:
+            self._last_ritual_sig = ritual_sig
+            self._ritual_closed_streak = 0
 
         self._active_zone_types = active_types
 
         if all_detections:
+            by_zone: dict[str, list[DetectedItem]] = {}
+            for d in all_detections:
+                by_zone.setdefault(d.zone_name, []).append(d)
+            for rz in refined_zones:
+                dets = by_zone.get(rz.name, [])
+                if dets:
+                    rec = self.tracker.record_scan(rz.name, dets)
+                    if rec is not None:
+                        self._refresh_session_ui()
+
             self.overlay.set_scan_results(refined_zones, all_detections)
             self.status_label.setText(
-                f"Escaneo completado: {len(all_detections)} ítems en {len(refined_zones)} zona(s)."
+                f"Escaneo completado ({elapsed_ms:.0f} ms): {len(all_detections)} ítems en {len(refined_zones)} zona(s)."
             )
             jackpots = find_divine_jackpots(all_detections, self.config.divine_alert_threshold)
             if jackpots:

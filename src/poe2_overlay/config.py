@@ -46,7 +46,7 @@ class OverlayConfig:
     auto_price_on_ctrl_c: bool = True
     divine_alert_sound: bool = True
     divine_alert_threshold: float = 1.0
-    highlight_best_pick: bool = True
+    highlight_best_pick: bool = False
     zones: list[ScanZone] = field(default_factory=list)
 
     @classmethod

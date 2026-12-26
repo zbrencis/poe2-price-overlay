@@ -668,12 +668,49 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     cfg = OverlayConfig.load(path=tmp_path / "missing.json", screen_w=2560, screen_h=1440)
     assert len(cfg.zones) == 4  # Ritual, Inventory, Stash 12x12, Stash Quad 24x24
     assert any(z.cols == 24 and z.rows == 24 for z in cfg.zones)
+    assert cfg.highlight_best_pick is False
     cfg.min_exalted_to_show = 5.0
     saved = cfg.save(path=tmp_path / "config.json")
     loaded = OverlayConfig.load(path=saved)
     assert loaded.min_exalted_to_show == 5.0
     assert loaded.read_stack_sizes is True
     assert loaded.auto_detect_open_panels is True
+
+
+def test_scanner_edge_and_border_leak_guards() -> None:
+    from poe2_overlay.scanner import _compute_border_leak, _compute_grad_mag, _compute_grad_zncc
+
+    # Synthetic textured 32x32 icon (sharp cross/ring detail) vs smooth bright center blob
+    tpl = np.zeros((32, 32, 3), dtype=np.uint8)
+    alpha = np.zeros((32, 32), dtype=np.uint8)
+    yy, xx = np.ogrid[:32, :32]
+    r2 = (xx - 16) ** 2 + (yy - 16) ** 2
+    alpha[r2 <= 100] = 255
+    tpl[r2 <= 100] = (90, 110, 140)
+    # Add crisp internal texture lines
+    tpl[12:20, 14:16] = (230, 230, 230)
+    tpl[14:16, 12:20] = (20, 20, 20)
+    tpl[18:22, 18:22] = (240, 200, 160)
+    mask = (alpha > 110).astype(np.uint8) * 255
+    tgrad = _compute_grad_mag(tpl)
+
+    assert _compute_grad_zncc(tpl, tgrad, mask) > 0.99
+
+    # Smooth bright-center blob (like a shiny belt buckle or ring gem) has poor edge correlation
+    blob = np.zeros((32, 32, 3), dtype=np.uint8)
+    dist = np.sqrt(r2)
+    val = np.clip(220 - dist * 16, 15, 220).astype(np.uint8)
+    blob[:, :, 0] = val
+    blob[:, :, 1] = val
+    blob[:, :, 2] = val
+    assert _compute_grad_zncc(blob, tgrad, mask) < 0.34
+
+    # Dark slot background around transparent margin -> low leak; bright belt strap across margin -> high leak
+    dark_slot = np.full((32, 32, 3), 18, dtype=np.uint8)
+    assert _compute_border_leak(dark_slot, alpha, is_stackable=False) < 0.05
+
+    belt_spill = np.full((32, 32, 3), 95, dtype=np.uint8)
+    assert _compute_border_leak(belt_spill, alpha, is_stackable=False) > 0.90
 
 
 def test_updater_semver_and_release_parsing(monkeypatch: pytest.MonkeyPatch) -> None:

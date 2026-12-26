@@ -1,4 +1,4 @@
-"""Fast coarse-to-fine computer-vision item icon matcher for PoE 2 grids."""
+"""Fast batched-BLAS computer-vision item icon matcher for PoE 2 grids."""
 
 from __future__ import annotations
 
@@ -16,34 +16,32 @@ from .stack_reader import StackSizeReader
 
 logger = logging.getLogger(__name__)
 
-# Canonical cell size for resolution-independent matching (fast + accurate at 1080p/1440p/4K)
+# Canonical cell size for resolution-independent matching (sharp enough for dimmed Omens, fast with batched BLAS)
 CELL_NORM_PX = 34
-COARSE_CELL_PX = 20
 
 
 @dataclass
-class _ScaleVariant:
-    scale: float
-    bgr: np.ndarray     # (th, tw, 3) uint8
-    mask: np.ndarray    # (th, tw) uint8 in {0, 255}
-
-
-@dataclass
-class _PreparedTemplate:
+class _TemplateMeta:
     entry: PriceEntry
-    grid_w: int
-    grid_h: int
-    variants: list[_ScaleVariant]
-    hsv_hist: np.ndarray
-    coarse_vec: np.ndarray  # unit-norm masked BGR vector at COARSE_CELL_PX
+    mask: np.ndarray        # (th, tw) uint8 in {0, 255}
+    alpha: np.ndarray       # (th, tw) uint8
+    grad_mag: np.ndarray    # (th, tw) float32 Sobel gradient magnitude
+    hsv_hist: np.ndarray    # unit-norm HSV foreground histogram
 
 
 @dataclass
-class _ShapeBucket:
+class _BatchedGroup:
+    """All templates sharing identical (grid_w, grid_h, tw, th) packed for single-BLAS masked ZNCC."""
+
     grid_w: int
     grid_h: int
-    templates: list[_PreparedTemplate]
-    coarse_matrix: np.ndarray  # (N, D) float32 for single-BLAS coarse pre-filtering
+    tw: int
+    th: int
+    shifts: list[tuple[int, int]]
+    metas: list[_TemplateMeta]
+    t_mat: np.ndarray       # (N, 3 * th * tw) float32 per-channel zero-mean unit-norm masked BGR
+    m_mat: np.ndarray       # (N, th * tw) float32 binary mask
+    m_cnt: np.ndarray       # (N,) float32 foreground pixel count
 
 
 def _infer_grid_dims(entry: PriceEntry, img_w: int, img_h: int) -> tuple[int, int]:
@@ -75,6 +73,57 @@ def _compute_fg_hsv_hist(bgr: np.ndarray, mask_u8: np.ndarray) -> np.ndarray:
     return hist
 
 
+def _compute_grad_mag(bgr_u8: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(bgr_u8, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    return np.hypot(gx, gy)
+
+
+def _compute_grad_zncc(patch_u8: np.ndarray, tpl_grad: np.ndarray, mask_u8: np.ndarray) -> float:
+    """Zero-mean normalized cross-correlation of Sobel edge magnitudes inside the foreground mask.
+
+    Rejects generic 'bright center + dark rim' false positives (e.g. a belt buckle or rare ring
+    matching an Abyss eye icon) whose brightness correlates but whose actual edge structure does not.
+    """
+    m = mask_u8 > 0
+    if int(m.sum()) < 24:
+        return 1.0
+    pg = _compute_grad_mag(patch_u8)[m]
+    tg = tpl_grad[m]
+    pg = pg - pg.mean()
+    tg = tg - tg.mean()
+    denom = float(np.linalg.norm(pg) * np.linalg.norm(tg))
+    if denom < 1e-5:
+        return 0.0
+    return float(np.dot(pg, tg) / denom)
+
+
+def _compute_border_leak(patch_u8: np.ndarray, alpha_u8: np.ndarray, is_stackable: bool) -> float:
+    """Fraction of template-transparent outer pixels that contain bright item artwork in the patch.
+
+    A genuine 1x1 item has dark PoE 2 slot background around its silhouette; a slice of a 2x1 belt
+    or 2x3 weapon spills bright artwork straight across those transparent margins.
+    """
+    th, tw = alpha_u8.shape[:2]
+    bg = alpha_u8 < 25
+    if is_stackable:
+        bg = bg.copy()
+        bg[: int(th * 0.32), : int(tw * 0.40)] = False
+        bg[int(th * 0.66) :, int(tw * 0.60) :] = False
+    else:
+        bg = bg.copy()
+    # Ignore 1px outermost rim where grid borders may fall
+    bg[0, :] = False
+    bg[-1, :] = False
+    bg[:, 0] = False
+    bg[:, -1] = False
+    if int(bg.sum()) < 20:
+        return 0.0
+    gray = patch_u8.mean(axis=2)
+    return float((gray[bg] > 48.0).mean())
+
+
 def _build_mask(alpha_res: np.ndarray, is_stackable: bool, gw: int, gh: int) -> np.ndarray:
     th, tw = alpha_res.shape[:2]
     mask = (alpha_res > 110).astype(np.uint8) * 255
@@ -86,7 +135,7 @@ def _build_mask(alpha_res: np.ndarray, is_stackable: bool, gw: int, gh: int) -> 
 
 
 class GridItemScanner:
-    """Matches cached PoE 2 item icons against occupied grid slots in a screenshot."""
+    """Matches cached PoE 2 item icons against occupied grid slots using batched BLAS masked ZNCC."""
 
     def __init__(
         self,
@@ -95,13 +144,13 @@ class GridItemScanner:
     ) -> None:
         self.catalog = catalog
         self.min_catalog_exalted = min_catalog_exalted
-        self.buckets: dict[tuple[int, int], _ShapeBucket] = {}
+        self.groups: list[_BatchedGroup] = []
         self.stack_reader = StackSizeReader()
         self._build_templates()
 
     def _build_templates(self) -> None:
-        self.buckets.clear()
-        grouped: dict[tuple[int, int], list[_PreparedTemplate]] = {}
+        self.groups.clear()
+        grouped: dict[tuple[int, int, int, int], list[tuple[_TemplateMeta, np.ndarray, np.ndarray, float]]] = {}
         candidates = self.catalog.visual_candidates(min_exalted=self.min_catalog_exalted)
 
         loaded = 0
@@ -124,61 +173,73 @@ class GridItemScanner:
 
             # 1x1 uses 2 scales (poe.ninja webp vs poecdn png framing); multi-cell poecdn icons are uniform
             scales = (0.94, 0.88) if (gw == 1 and gh == 1) else (0.94,)
-            variants: list[_ScaleVariant] = []
+            any_added = False
             for sc in scales:
                 tw = max(14, int(round(base_w * sc)))
                 th = max(14, int(round(base_h * sc)))
                 t_bgr = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
                 t_a = cv2.resize(alpha, (tw, th), interpolation=cv2.INTER_AREA)
                 t_mask = _build_mask(t_a, entry.is_stackable, gw, gh)
-                if int((t_mask > 0).sum()) < 30:
+                m_f = (t_mask > 0).astype(np.float32)
+                m_cnt = float(m_f.sum())
+                if m_cnt < 30.0:
                     continue
-                variants.append(_ScaleVariant(scale=sc, bgr=t_bgr, mask=t_mask))
 
-            if not variants:
-                continue
+                bf = t_bgr.astype(np.float32)
+                ch_mean = (bf * m_f[:, :, None]).sum(axis=(0, 1), keepdims=True) / m_cnt
+                t_zm = (bf - ch_mean) * m_f[:, :, None]
+                t_norm = float(np.linalg.norm(t_zm))
+                if t_norm < 1e-4:
+                    continue
 
-            # Coarse feature vector at COARSE_CELL_PX for fast BLAS pre-filtering
-            cw_px, ch_px = gw * COARSE_CELL_PX, gh * COARSE_CELL_PX
-            c_bgr = cv2.resize(bgr, (cw_px, ch_px), interpolation=cv2.INTER_AREA).astype(np.float32)
-            c_a = cv2.resize(alpha, (cw_px, ch_px), interpolation=cv2.INTER_AREA)
-            c_mask = (_build_mask(c_a, entry.is_stackable, gw, gh) > 0).astype(np.float32)[:, :, None]
-            ms = float(c_mask.sum())
-            if ms < 12:
-                continue
-            slot_bg = np.array([[[28.0, 14.0, 10.0]]], dtype=np.float32)
-            c_comp = c_bgr * c_mask + slot_bg * (1.0 - c_mask)
-            c_means = c_comp.mean(axis=(0, 1), keepdims=True)
-            c_vec = (c_comp - c_means).ravel()
-            c_norm = float(np.linalg.norm(c_vec))
-            if c_norm < 1e-4:
-                continue
-            c_vec /= c_norm
-
-            hsv_hist = _compute_fg_hsv_hist(variants[0].bgr, variants[0].mask)
-
-            grouped.setdefault((gw, gh), []).append(
-                _PreparedTemplate(
+                meta = _TemplateMeta(
                     entry=entry,
+                    mask=t_mask,
+                    alpha=t_a,
+                    grad_mag=_compute_grad_mag(t_bgr),
+                    hsv_hist=_compute_fg_hsv_hist(t_bgr, t_mask),
+                )
+                grouped.setdefault((gw, gh, tw, th), []).append(
+                    (meta, (t_zm / t_norm).ravel(), m_f.ravel(), m_cnt)
+                )
+                any_added = True
+
+            if any_added:
+                loaded += 1
+
+        # Order larger multi-cell shapes first
+        for (gw, gh, tw, th), rows in sorted(
+            grouped.items(),
+            key=lambda kv: (kv[0][0] * kv[0][1], kv[0][1], kv[0][0], kv[0][2]),
+            reverse=True,
+        ):
+            ph, pw = gh * CELL_NORM_PX, gw * CELL_NORM_PX
+            dx_max, dy_max = pw - tw, ph - th
+            step_x = 1 if dx_max <= 2 else max(1, dx_max // 2)
+            step_y = 1 if dy_max <= 2 else max(1, dy_max // 2)
+            xs = list(range(0, dx_max + 1, step_x))
+            ys = list(range(0, dy_max + 1, step_y))
+            if dx_max not in xs:
+                xs.append(dx_max)
+            if dy_max not in ys:
+                ys.append(dy_max)
+            shifts = [(x, y) for y in ys for x in xs]
+
+            self.groups.append(
+                _BatchedGroup(
                     grid_w=gw,
                     grid_h=gh,
-                    variants=variants,
-                    hsv_hist=hsv_hist,
-                    coarse_vec=c_vec,
+                    tw=tw,
+                    th=th,
+                    shifts=shifts,
+                    metas=[r[0] for r in rows],
+                    t_mat=np.vstack([r[1] for r in rows]).astype(np.float32),
+                    m_mat=np.vstack([r[2] for r in rows]).astype(np.float32),
+                    m_cnt=np.array([r[3] for r in rows], dtype=np.float32),
                 )
             )
-            loaded += 1
 
-        for shape, tpls in grouped.items():
-            mat = np.vstack([t.coarse_vec for t in tpls]).astype(np.float32)
-            self.buckets[shape] = _ShapeBucket(
-                grid_w=shape[0],
-                grid_h=shape[1],
-                templates=tpls,
-                coarse_matrix=mat,
-            )
-
-        logger.info("Prepared %d CV templates across %d grid shapes", loaded, len(self.buckets))
+        logger.info("Prepared %d CV templates across %d batched BLAS groups", loaded, len(self.groups))
 
     def scan_zone(
         self,
@@ -189,7 +250,7 @@ class GridItemScanner:
         refine_grid: bool = True,
         check_open: bool = True,
         read_stacks: bool = True,
-        mark_best_pick: bool = True,
+        mark_best_pick: bool = False,
     ) -> tuple[ScanZone, list[DetectedItem]]:
         """Scan a calibrated grid zone and return (refined_zone, matched_items)."""
         if not zone.enabled:
@@ -204,84 +265,180 @@ class GridItemScanner:
             return rz, []
 
         H, W = screen_bgr.shape[:2]
+        x_start = max(0, rz.x)
+        y_start = max(0, rz.y)
+        x_end = min(W, rz.x + rz.width)
+        y_end = min(H, rz.y + rz.height)
+        if (x_end - x_start) < 24 or (y_end - y_start) < 24:
+            return rz, []
+
+        # Resize the entire grid region ONCE into canonical CELL_NORM_PX coordinates
+        zone_u8 = cv2.resize(
+            screen_bgr[y_start:y_end, x_start:x_end],
+            (rz.cols * CELL_NORM_PX, rz.rows * CELL_NORM_PX),
+            interpolation=cv2.INTER_AREA,
+        )
+        zone_f = zone_u8.astype(np.float32)
+        zone_sq = (zone_f * zone_f).sum(axis=2)
+
+        # (gw, gh, r, c) -> (best_comb, second_comb, grad_z, hist_sim, leak, raw_z, entry, dimmed, dimmed_ritual)
+        best_by_win: dict[
+            tuple[int, int, int, int],
+            tuple[float, float, float, float, float, float, PriceEntry, bool, bool],
+        ] = {}
+
+        for grp in self.groups:
+            gw, gh, tw, th = grp.grid_w, grp.grid_h, grp.tw, grp.th
+            win_rc = [
+                (r, c)
+                for r in range(rz.rows - gh + 1)
+                for c in range(rz.cols - gw + 1)
+                if occupied[r : r + gh, c : c + gw].all()
+            ]
+            if not win_rc:
+                continue
+
+            shifts = grp.shifts
+            n_shifts = len(shifts)
+            n_wins = len(win_rc)
+            m_tot = n_wins * n_shifts
+            area = th * tw
+
+            p_bgr = np.empty((area * 3, m_tot), dtype=np.float32)
+            p_c0 = np.empty((area, m_tot), dtype=np.float32)
+            p_c1 = np.empty((area, m_tot), dtype=np.float32)
+            p_c2 = np.empty((area, m_tot), dtype=np.float32)
+            p_sq = np.empty((area, m_tot), dtype=np.float32)
+
+            col_i = 0
+            for r, c in win_rc:
+                by = r * CELL_NORM_PX
+                bx = c * CELL_NORM_PX
+                for dx, dy in shifts:
+                    sl = zone_f[by + dy : by + dy + th, bx + dx : bx + dx + tw]
+                    p_bgr[:, col_i] = sl.ravel()
+                    p_c0[:, col_i] = sl[:, :, 0].ravel()
+                    p_c1[:, col_i] = sl[:, :, 1].ravel()
+                    p_c2[:, col_i] = sl[:, :, 2].ravel()
+                    p_sq[:, col_i] = zone_sq[by + dy : by + dy + th, bx + dx : bx + dx + tw].ravel()
+                    col_i += 1
+
+            # Exact masked per-channel TM_CCOEFF_NORMED across ALL templates & ALL windows in 1 BLAS pass
+            num = grp.t_mat @ p_bgr
+            s0 = grp.m_mat @ p_c0
+            s1 = grp.m_mat @ p_c1
+            s2 = grp.m_mat @ p_c2
+            sq = grp.m_mat @ p_sq
+            var = sq - (s0 * s0 + s1 * s1 + s2 * s2) / grp.m_cnt[:, None]
+            zncc = num / np.sqrt(np.maximum(var, 1e-6))
+            zncc = zncc.reshape(len(grp.metas), n_wins, n_shifts)
+
+            max_z = zncc.max(axis=2)
+            arg_s = zncc.argmax(axis=2)
+
+            k_top = min(5, len(grp.metas))
+            for wi, (r, c) in enumerate(win_rc):
+                col_z = max_z[:, wi]
+                top_idxs = np.argpartition(col_z, -k_top)[-k_top:]
+                top_idxs = top_idxs[np.argsort(col_z[top_idxs])[::-1]]
+                if float(col_z[top_idxs[0]]) < 0.50:
+                    continue
+
+                by = r * CELL_NORM_PX
+                bx = c * CELL_NORM_PX
+                mean_b = float(zone_f[by : by + gh * CELL_NORM_PX, bx : bx + gw * CELL_NORM_PX].mean())
+                dimmed_ritual = rz.zone_type == "ritual" and mean_b < 46.0
+                dimmed = mean_b < 48.0
+
+                key = (gw, gh, r, c)
+                cur = best_by_win.get(key)
+
+                for ti_np in top_idxs:
+                    ti = int(ti_np)
+                    zv = float(col_z[ti])
+                    if not np.isfinite(zv) or zv < 0.50:
+                        continue
+                    meta = grp.metas[ti]
+                    dx, dy = shifts[int(arg_s[ti, wi])]
+                    sl_u8 = zone_u8[by + dy : by + dy + th, bx + dx : bx + dx + tw]
+                    hist_sim = float(np.dot(_compute_fg_hsv_hist(sl_u8, meta.mask), meta.hsv_hist))
+                    comb = zv if dimmed_ritual else (0.88 * zv + 0.12 * hist_sim)
+
+                    if cur is None or comb > cur[0]:
+                        sec = (
+                            cur[0]
+                            if (cur is not None and cur[6].name != meta.entry.name)
+                            else (cur[1] if cur is not None else 0.0)
+                        )
+                        gz = _compute_grad_zncc(sl_u8, meta.grad_mag, meta.mask)
+                        leak = (
+                            _compute_border_leak(sl_u8, meta.alpha, meta.entry.is_stackable)
+                            if (gw == 1 and gh == 1)
+                            else 0.0
+                        )
+                        cur = (comb, sec, gz, hist_sim, leak, zv, meta.entry, dimmed, dimmed_ritual)
+                    elif meta.entry.name != cur[6].name and comb > cur[1]:
+                        cur = (cur[0], comb, cur[2], cur[3], cur[4], cur[5], cur[6], cur[7], cur[8])
+
+                if cur is not None:
+                    best_by_win[key] = cur
+
         cw = rz.cell_width
         ch = rz.cell_height
-
         raw_matches: list[DetectedItem] = []
-        shapes = sorted(self.buckets.keys(), key=lambda s: (s[0] * s[1], s[1], s[0]), reverse=True)
 
-        for shape in shapes:
-            bucket = self.buckets[shape]
-            gw, gh = shape
-            norm_w, norm_h = gw * CELL_NORM_PX, gh * CELL_NORM_PX
-            coarse_w, coarse_h = gw * COARSE_CELL_PX, gh * COARSE_CELL_PX
+        for (gw, gh, r, c), (comb, sec, gz, hist_sim, leak, raw_z, entry, dimmed, dimmed_ritual) in best_by_win.items():
+            eff_thresh = match_threshold if (gw * gh) == 1 else max(0.60, match_threshold - 0.05)
+            margin = comb - sec
 
-            for r in range(rz.rows - gh + 1):
-                for c in range(rz.cols - gw + 1):
-                    if not occupied[r : r + gh, c : c + gw].all():
-                        continue
+            # Unaffordable dimmed Ritual Favours items: pure ZNCC + edge sanity (or clear Ritual Omen separation)
+            is_dimmed_ritual_match = dimmed_ritual and (
+                (comb >= 0.65 and gz >= 0.30)
+                or (entry.category == "Ritual" and comb >= 0.55 and margin >= 0.10)
+            )
 
-                    x0 = max(0, int(round(rz.x + c * cw)))
-                    y0 = max(0, int(round(rz.y + r * ch)))
-                    x1 = min(W, int(round(rz.x + (c + gw) * cw)))
-                    y1 = min(H, int(round(rz.y + (r + gh) * ch)))
-                    if (x1 - x0) < 12 or (y1 - y0) < 12:
-                        continue
+            if comb < eff_thresh and not is_dimmed_ritual_match:
+                continue
 
-                    patch_raw = screen_bgr[y0:y1, x0:x1]
-                    patch_norm = cv2.resize(patch_raw, (norm_w, norm_h), interpolation=cv2.INTER_AREA)
+            if (gw * gh) == 1 and not is_dimmed_ritual_match:
+                # Color sanity check against random Rare rings/amulets
+                if comb < 0.78 and hist_sim < 0.35:
+                    continue
+                # Sobel edge-structure check eliminates generic bright-center false positives (e.g. Ulaman's Gaze on belts/rings)
+                if gz < 0.34 and raw_z < 0.84:
+                    continue
+                # Transparent-margin check prevents matching a 1x1 icon onto a slice of a 2x1 belt or 2x3 weapon
+                if leak > 0.45 and raw_z < 0.85:
+                    continue
 
-                    mean_brightness = float(patch_norm.mean())
-                    dimmed_ritual = (rz.zone_type == "ritual" and mean_brightness < 46.0)
-                    best_tpl, best_score, second_score, best_hist = self._match_patch_bucket(
-                        patch_norm,
-                        bucket,
-                        coarse_w,
-                        coarse_h,
-                        zone_type=rz.zone_type,
-                        ignore_color=dimmed_ritual,
-                    )
-                    if best_tpl is None:
-                        continue
+            x0 = max(0, int(round(rz.x + c * cw)))
+            y0 = max(0, int(round(rz.y + r * ch)))
+            x1 = min(W, int(round(rz.x + (c + gw) * cw)))
+            y1 = min(H, int(round(rz.y + (r + gh) * ch)))
+            if (x1 - x0) < 12 or (y1 - y0) < 12:
+                continue
 
-                    dimmed = mean_brightness < 48.0
-                    eff_thresh = match_threshold if (gw * gh) == 1 else max(0.60, match_threshold - 0.05)
+            stack_sz = 1
+            if read_stacks and gw == 1 and gh == 1 and entry.is_multipliable_stack:
+                stack_sz = self.stack_reader.read_stack_size(screen_bgr[y0:y1, x0:x1])
 
-                    # On dimmed/desaturated unaffordable Ritual Favours items, score is pure ZNCC:
-                    # accept >= 0.65 directly OR >= 0.55 when clearly separated from runner-up (>= 0.10 margin)
-                    margin = best_score - second_score
-                    is_dimmed_ritual_match = dimmed_ritual and (
-                        best_score >= 0.65 or (best_score >= 0.55 and margin >= 0.10)
-                    )
-
-                    if best_score < eff_thresh and not is_dimmed_ritual_match:
-                        continue
-
-                    # Prevent Rare rings/amulets from falsely matching 1x1 Abyss/Currency icons with poor color agreement
-                    if (gw * gh) == 1 and best_score < 0.78 and best_hist < 0.35 and not is_dimmed_ritual_match:
-                        continue
-
-                    stack_sz = 1
-                    if read_stacks and gw == 1 and gh == 1 and best_tpl.entry.is_multipliable_stack:
-                        stack_sz = self.stack_reader.read_stack_size(patch_raw)
-
-                    raw_matches.append(
-                        DetectedItem(
-                            zone_name=rz.name,
-                            col=c,
-                            row=r,
-                            grid_w=gw,
-                            grid_h=gh,
-                            screen_x=x0,
-                            screen_y=y0,
-                            screen_w=x1 - x0,
-                            screen_h=y1 - y0,
-                            entry=best_tpl.entry,
-                            confidence=best_score,
-                            stack_size=stack_sz,
-                            dimmed=dimmed,
-                        )
-                    )
+            raw_matches.append(
+                DetectedItem(
+                    zone_name=rz.name,
+                    col=c,
+                    row=r,
+                    grid_w=gw,
+                    grid_h=gh,
+                    screen_x=x0,
+                    screen_y=y0,
+                    screen_w=x1 - x0,
+                    screen_h=y1 - y0,
+                    entry=entry,
+                    confidence=comb,
+                    stack_size=stack_sz,
+                    dimmed=dimmed,
+                )
+            )
 
         # Greedy cell-level NMS (prefer higher score, with tie-breaker bonus for multi-cell matches)
         raw_matches.sort(
@@ -305,76 +462,3 @@ class GridItemScanner:
 
         accepted.sort(key=lambda d: (d.row, d.col))
         return rz, accepted
-
-    def _match_patch_bucket(
-        self,
-        patch_norm: np.ndarray,
-        bucket: _ShapeBucket,
-        coarse_w: int,
-        coarse_h: int,
-        zone_type: str = "generic",
-        ignore_color: bool = False,
-    ) -> tuple[Optional[_PreparedTemplate], float, float, float]:
-        """Two-stage matcher: fast BLAS shortlist -> exact multi-scale masked TM_CCOEFF_NORMED."""
-        n_tpl = len(bucket.templates)
-        if n_tpl == 0:
-            return None, 0.0, 0.0, 0.0
-
-        shortlist_k = 64 if (bucket.grid_w == 1 and bucket.grid_h == 1) else 16
-        if n_tpl > shortlist_k:
-            c_patch = cv2.resize(patch_norm, (coarse_w, coarse_h), interpolation=cv2.INTER_AREA).astype(np.float32)
-            c_means = c_patch.mean(axis=(0, 1), keepdims=True)
-            p_vec = (c_patch - c_means).ravel()
-            p_norm = float(np.linalg.norm(p_vec))
-            if p_norm < 1e-4:
-                return None, 0.0, 0.0, 0.0
-            p_vec /= p_norm
-            coarse_scores = bucket.coarse_matrix @ p_vec
-            top_idxs = set(int(i) for i in np.argpartition(coarse_scores, -shortlist_k)[-shortlist_k:])
-            # Always evaluate all Ritual Omens in Ritual Favours so dimmed Omens are never dropped by shortlist
-            if zone_type == "ritual" and bucket.grid_w == 1 and bucket.grid_h == 1:
-                for idx, tpl in enumerate(bucket.templates):
-                    if tpl.entry.category == "Ritual":
-                        top_idxs.add(idx)
-            shortlist = [bucket.templates[i] for i in top_idxs]
-        else:
-            shortlist = bucket.templates
-
-        # Stage 2: Exact multi-scale alpha-masked OpenCV ZNCC + HSV color sanity check
-        best_tpl: Optional[_PreparedTemplate] = None
-        best_score = 0.0
-        second_score = 0.0
-        best_hist = 0.0
-
-        for tpl in shortlist:
-            best_zncc = 0.0
-            best_loc = (0, 0)
-            best_var = tpl.variants[0]
-            for var in tpl.variants:
-                res = cv2.matchTemplate(patch_norm, var.bgr, cv2.TM_CCOEFF_NORMED, mask=var.mask)
-                _, maxv, _, maxloc = cv2.minMaxLoc(res)
-                if np.isfinite(maxv) and maxv > best_zncc:
-                    best_zncc = float(maxv)
-                    best_loc = maxloc
-                    best_var = var
-
-            if best_zncc < 0.48:
-                continue
-
-            lx, ly = best_loc
-            vh, vw = best_var.bgr.shape[:2]
-            aligned = patch_norm[ly : ly + vh, lx : lx + vw]
-            phist = _compute_fg_hsv_hist(aligned, best_var.mask)
-            hist_sim = float(np.dot(phist, tpl.hsv_hist))
-
-            # Unaffordable Ritual items are desaturated by PoE 2, so don't penalize them with color hist
-            combined = best_zncc if ignore_color else (0.88 * best_zncc + 0.12 * hist_sim)
-            if combined > best_score:
-                second_score = best_score
-                best_score = combined
-                best_tpl = tpl
-                best_hist = hist_sim
-            elif combined > second_score:
-                second_score = combined
-
-        return best_tpl, best_score, second_score, best_hist
