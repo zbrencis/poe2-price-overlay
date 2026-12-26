@@ -25,7 +25,7 @@ class OverlayConfig:
     price_source: str = "poe.ninja"  # "poe.ninja" (with poe2scout fallback) | "poe2scout"
     display_unit: str = "auto"  # "auto" | "exalted" | "divine"
     scan_hotkey: str = "f7"  # Hold or toggle to scan grid zones
-    hover_hotkey: str = "f8"  # Hover over any item -> Ctrl+C + price badge
+    hover_hotkey: str = "ctrl+c"  # Hover over any item -> open price check (configurable: ctrl+c, alt+d, f8, etc.)
     clear_hotkey: str = "escape"
     hold_to_show: bool = False  # False = toggle on press; True = show while held
     min_exalted_to_show: float = 0.0
@@ -34,7 +34,7 @@ class OverlayConfig:
     show_zone_totals: bool = True
     badge_opacity: float = 0.96
     badge_scale: float = 1.22  # 1.0 = Normal, 1.22 = Grande (default), 1.45 = Extra Grande
-    config_version: int = 2
+    config_version: int = 3
     cache_ttl_minutes: int = 30
     auto_refresh_minutes: int = 30
     only_when_poe2_focused: bool = False
@@ -139,19 +139,22 @@ class OverlayConfig:
         cfg_ver = int(data.get("config_version", 1))
         min_ex = float(data.get("min_exalted_to_show", cls.min_exalted_to_show))
         opacity = float(data.get("badge_opacity", cls.badge_opacity))
-        # One-time migration from v1 defaults so sub-1 ex Ritual/Inventory items are visible immediately
+        hover_hk = str(data.get("hover_hotkey", cls.hover_hotkey))
+        # One-time migrations from earlier defaults
         if cfg_ver < 2:
             if abs(min_ex - 1.0) < 1e-6:
                 min_ex = 0.0
             if abs(opacity - 0.92) < 1e-6:
                 opacity = 0.96
+        if cfg_ver < 3 and hover_hk.strip().lower() == "f8":
+            hover_hk = "ctrl+c"
         return cls(
-            config_version=2,
+            config_version=3,
             league=str(data.get("league", cls.league)),
             price_source=str(data.get("price_source", cls.price_source)),
             display_unit=str(data.get("display_unit", cls.display_unit)),
             scan_hotkey=str(data.get("scan_hotkey", cls.scan_hotkey)),
-            hover_hotkey=str(data.get("hover_hotkey", cls.hover_hotkey)),
+            hover_hotkey=hover_hk,
             clear_hotkey=str(data.get("clear_hotkey", cls.clear_hotkey)),
             hold_to_show=bool(data.get("hold_to_show", cls.hold_to_show)),
             min_exalted_to_show=min_ex,

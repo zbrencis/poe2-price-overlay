@@ -335,7 +335,7 @@ class PriceOverlayWindow(QWidget):
             tot_ex = sum(i.total_exalted for i in items)
             tot_div = sum(i.total_divine for i in items)
             amt_str, cur_key, _ = (
-                format_price_parts(tot_ex, tot_div, self.display_unit, self.divine_per_mirror)
+                format_price_parts(tot_ex, tot_div, self.display_unit, self.divine_per_mirror, round_whole=True)
                 if items
                 else ("0", "exalted", "low")
             )
@@ -375,6 +375,7 @@ class PriceOverlayWindow(QWidget):
             det.total_divine,
             display_unit=self.display_unit,
             divine_per_mirror=self.divine_per_mirror,
+            round_whole=True,
         )
         bg_top, bg_bot, border_hex, text_hex, frame_alpha = TIER_COLORS.get(tier, TIER_COLORS["low"])
 
@@ -400,15 +401,15 @@ class PriceOverlayWindow(QWidget):
             painter.drawRoundedRect(QRectF(sx + 1.5, sy + 1.5, sw - 3, sh - 3), 4.0, 4.0)
 
         compact = sw < 32
-        base_pt = 7.5 if compact else (9.5 if det.grid_w >= 2 else 8.5)
-        scaled_pt = max(7, int(round(base_pt * self.badge_scale)))
+        base_pt = 8.0 if compact else (10.5 if det.grid_w >= 2 else 9.5)
+        scaled_pt = max(8, int(round(base_pt * self.badge_scale)))
         price_font = QFont("Segoe UI", scaled_pt, QFont.Weight.ExtraBold)
         painter.setFont(price_font)
         fm = QFontMetrics(price_font)
 
-        num_text = f"{amt_str}+" if (det.entry.category.startswith("Unique") and not compact) else amt_str
-        base_icon = 12 if compact else (16 if det.grid_w >= 2 else 15)
-        icon_sz = max(12, int(round(base_icon * self.badge_scale)))
+        num_text = f"{amt_str}+" if (det.entry.category.startswith("Unique") and not compact and amt_str != "<1") else amt_str
+        base_icon = 13 if compact else (17 if det.grid_w >= 2 else 16)
+        icon_sz = max(13, int(round(base_icon * self.badge_scale)))
         gap = 3
         text_w = fm.horizontalAdvance(num_text)
         content_w = text_w + gap + icon_sz

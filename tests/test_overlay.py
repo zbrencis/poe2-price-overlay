@@ -103,6 +103,41 @@ def test_format_price_parts_currency_icons() -> None:
     assert format_price_parts(700000.0, 2000.0, "auto", divine_per_mirror=2000.0) == ("1", "mirror", "mirror")
 
 
+def test_format_price_parts_round_whole() -> None:
+    assert format_price_parts(0.3, 0.001, "auto", round_whole=True) == ("<1", "exalted", "low")
+    assert format_price_parts(0.8, 0.002, "auto", round_whole=True) == ("1", "exalted", "low")
+    assert format_price_parts(7.4, 0.02, "auto", round_whole=True) == ("7", "exalted", "low")
+    assert format_price_parts(49.6, 0.14, "auto", round_whole=True) == ("50", "exalted", "mid")
+    assert format_price_parts(1903.0, 5.4, "auto", round_whole=True) == ("5", "divine", "divine")
+    assert format_price_parts(560.0, 1.6, "auto", round_whole=True) == ("2", "divine", "divine")
+    assert format_price_parts(700000.0, 2000.0, "auto", divine_per_mirror=2000.0, round_whole=True) == (
+        "1",
+        "mirror",
+        "mirror",
+    )
+
+
+def test_hotkey_spec_and_ctrl_c_migration() -> None:
+    from poe2_overlay.hotkeys import is_native_ctrl_c, parse_hotkey_spec
+
+    assert parse_hotkey_spec("ctrl+c") == (frozenset({"ctrl"}), "c")
+    assert parse_hotkey_spec("Control + D") == (frozenset({"ctrl"}), "d")
+    assert parse_hotkey_spec("alt+d") == (frozenset({"alt"}), "d")
+    assert parse_hotkey_spec("F8") == (frozenset(), "f8")
+    assert is_native_ctrl_c("ctrl+c") is True
+    assert is_native_ctrl_c("Control+C") is True
+    assert is_native_ctrl_c("alt+d") is False
+    assert is_native_ctrl_c("f8") is False
+
+    migrated = OverlayConfig.from_dict({"config_version": 2, "hover_hotkey": "f8"})
+    assert migrated.hover_hotkey == "ctrl+c"
+    assert migrated.config_version == 3
+
+    preserved = OverlayConfig.from_dict({"config_version": 2, "hover_hotkey": "alt+d"})
+    assert preserved.hover_hotkey == "alt+d"
+    assert preserved.config_version == 3
+
+
 def test_clipboard_currency_stack(tmp_path: Path) -> None:
     cat = _sample_catalog(tmp_path)
     raw = """Item Class: Stackable Currency

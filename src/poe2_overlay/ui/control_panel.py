@@ -40,7 +40,7 @@ from ..alerts import find_divine_jackpots, play_divine_chime
 from ..clipboard_parser import parse_poe2_clipboard, price_clipboard_item
 from ..config import OverlayConfig
 from ..grid_detector import compute_zone_signature, is_panel_open
-from ..hotkeys import GlobalHotkeyManager, SENTINEL_TEXT, trigger_copy_and_read_clipboard
+from ..hotkeys import GlobalHotkeyManager, SENTINEL_TEXT, is_native_ctrl_c, trigger_copy_and_read_clipboard
 from ..models import ClipboardPriceResult, DetectedItem, ScanZone, format_price, format_price_parts
 from ..pricing import PriceCatalog, PricingClient
 from ..scanner import GridItemScanner
@@ -460,8 +460,9 @@ class ControlPanelWindow(QMainWindow):
         hk_form.addRow("Escanear cuadrícula:", self.scan_key_edit)
 
         self.hover_key_edit = QLineEdit(self.config.hover_hotkey)
+        self.hover_key_edit.setPlaceholderText("ctrl+c (o alt+d, f8...)")
         self.hover_key_edit.editingFinished.connect(self._on_hotkeys_changed)
-        hk_form.addRow("Hover ítem (Ctrl+C EN/ES):", self.hover_key_edit)
+        hk_form.addRow("Ver ítem específico (ej. ctrl+c, alt+d, f8):", self.hover_key_edit)
 
         self.hold_checkbox = QCheckBox("Mantener pulsado para ver (ocultar al soltar)")
         self.hold_checkbox.setChecked(self.config.hold_to_show)
@@ -483,7 +484,7 @@ class ControlPanelWindow(QMainWindow):
         self.stacks_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.stacks_cb)
 
-        self.live_trade_cb = QCheckBox("Búsqueda en vivo en PoE 2 Trade para Uniques y Raros (F8 / Ctrl+C)")
+        self.live_trade_cb = QCheckBox("Búsqueda en vivo en PoE 2 Trade para Uniques y Raros (Ctrl+C / atajo)")
         self.live_trade_cb.setChecked(self.config.live_trade_for_rares)
         self.live_trade_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.live_trade_cb)
@@ -690,7 +691,9 @@ class ControlPanelWindow(QMainWindow):
 
     def _on_hotkeys_changed(self) -> None:
         self.config.scan_hotkey = self.scan_key_edit.text().strip().lower() or "f7"
-        self.config.hover_hotkey = self.hover_key_edit.text().strip().lower() or "f8"
+        self.config.hover_hotkey = self.hover_key_edit.text().strip().lower() or "ctrl+c"
+        self.scan_key_edit.setText(self.config.scan_hotkey)
+        self.hover_key_edit.setText(self.config.hover_hotkey)
         self.config.hold_to_show = self.hold_checkbox.isChecked()
         self.config.save()
         self.scan_now_btn.setText(f"Escanear ahora ({self.config.scan_hotkey.upper()})")
@@ -741,7 +744,7 @@ class ControlPanelWindow(QMainWindow):
             f"Listo ({catalog.rates.source}) · {catalog.league} · "
             f"{len(catalog.entries)} ítems · 1 Div = {catalog.rates.exalted_per_divine:.0f} Ex\n"
             f"Atajos: {self.config.scan_hotkey.upper()} escanear cuadrícula · "
-            f"{self.config.hover_hotkey.upper()} chequear ítem (Ctrl+C) · ESC ocultar"
+            f"{self.config.hover_hotkey.upper()} ver ítem específico · ESC ocultar"
         )
         self.status_label.setText(msg)
         self.overlay.show_toast(f"PoE 2 Overlay v2 listo · 1 Div = {catalog.rates.exalted_per_divine:.0f} Ex")
@@ -896,6 +899,7 @@ class ControlPanelWindow(QMainWindow):
                     top.total_divine,
                     display_unit="auto",
                     divine_per_mirror=mir_rate,
+                    round_whole=True,
                 )
                 key = f"{top.zone_name}:{top.entry.name}:{top.col},{top.row}"
                 self.overlay.show_jackpot_banner(f"★ JACKPOT: {top.entry.name} · {amt} ★", currency_key=ckey)
@@ -913,7 +917,7 @@ class ControlPanelWindow(QMainWindow):
 
     def _on_clipboard_changed(self) -> None:
         """Instantly price any PoE 2 item copied directly with Ctrl+C in-game (works even if PoE 2 runs as Admin)."""
-        if not self.config.auto_price_on_ctrl_c or self.catalog is None:
+        if not (self.config.auto_price_on_ctrl_c or is_native_ctrl_c(self.config.hover_hotkey)) or self.catalog is None:
             return
         if time.monotonic() < self._suppress_clipboard_until:
             return

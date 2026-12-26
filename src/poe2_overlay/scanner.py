@@ -231,24 +231,27 @@ class GridItemScanner:
                     patch_raw = screen_bgr[y0:y1, x0:x1]
                     patch_norm = cv2.resize(patch_raw, (norm_w, norm_h), interpolation=cv2.INTER_AREA)
 
+                    mean_brightness = float(patch_norm.mean())
+                    dimmed_ritual = (rz.zone_type == "ritual" and mean_brightness < 46.0)
                     best_tpl, best_score, second_score, best_hist = self._match_patch_bucket(
-                        patch_norm, bucket, coarse_w, coarse_h
+                        patch_norm,
+                        bucket,
+                        coarse_w,
+                        coarse_h,
+                        zone_type=rz.zone_type,
+                        ignore_color=dimmed_ritual,
                     )
                     if best_tpl is None:
                         continue
 
-                    mean_brightness = float(patch_norm.mean())
                     dimmed = mean_brightness < 48.0
                     eff_thresh = match_threshold if (gw * gh) == 1 else max(0.60, match_threshold - 0.05)
 
-                    # On dimmed/desaturated unaffordable Ritual Favours items, allow lower combined score
-                    # ONLY when the runner-up margin is very large (>= 0.12)
+                    # On dimmed/desaturated unaffordable Ritual Favours items, score is pure ZNCC:
+                    # accept >= 0.65 directly OR >= 0.55 when clearly separated from runner-up (>= 0.10 margin)
                     margin = best_score - second_score
-                    is_dimmed_ritual_match = (
-                        rz.zone_type == "ritual"
-                        and mean_brightness < 42.0
-                        and best_score >= 0.49
-                        and margin >= 0.12
+                    is_dimmed_ritual_match = dimmed_ritual and (
+                        best_score >= 0.65 or (best_score >= 0.55 and margin >= 0.10)
                     )
 
                     if best_score < eff_thresh and not is_dimmed_ritual_match:
@@ -309,13 +312,15 @@ class GridItemScanner:
         bucket: _ShapeBucket,
         coarse_w: int,
         coarse_h: int,
+        zone_type: str = "generic",
+        ignore_color: bool = False,
     ) -> tuple[Optional[_PreparedTemplate], float, float, float]:
         """Two-stage matcher: fast BLAS shortlist -> exact multi-scale masked TM_CCOEFF_NORMED."""
         n_tpl = len(bucket.templates)
         if n_tpl == 0:
             return None, 0.0, 0.0, 0.0
 
-        shortlist_k = 28 if (bucket.grid_w == 1 and bucket.grid_h == 1) else 12
+        shortlist_k = 64 if (bucket.grid_w == 1 and bucket.grid_h == 1) else 16
         if n_tpl > shortlist_k:
             c_patch = cv2.resize(patch_norm, (coarse_w, coarse_h), interpolation=cv2.INTER_AREA).astype(np.float32)
             c_means = c_patch.mean(axis=(0, 1), keepdims=True)
@@ -325,8 +330,13 @@ class GridItemScanner:
                 return None, 0.0, 0.0, 0.0
             p_vec /= p_norm
             coarse_scores = bucket.coarse_matrix @ p_vec
-            top_idxs = np.argpartition(coarse_scores, -shortlist_k)[-shortlist_k:]
-            shortlist = [bucket.templates[int(i)] for i in top_idxs]
+            top_idxs = set(int(i) for i in np.argpartition(coarse_scores, -shortlist_k)[-shortlist_k:])
+            # Always evaluate all Ritual Omens in Ritual Favours so dimmed Omens are never dropped by shortlist
+            if zone_type == "ritual" and bucket.grid_w == 1 and bucket.grid_h == 1:
+                for idx, tpl in enumerate(bucket.templates):
+                    if tpl.entry.category == "Ritual":
+                        top_idxs.add(idx)
+            shortlist = [bucket.templates[i] for i in top_idxs]
         else:
             shortlist = bucket.templates
 
@@ -357,7 +367,8 @@ class GridItemScanner:
             phist = _compute_fg_hsv_hist(aligned, best_var.mask)
             hist_sim = float(np.dot(phist, tpl.hsv_hist))
 
-            combined = 0.88 * best_zncc + 0.12 * hist_sim
+            # Unaffordable Ritual items are desaturated by PoE 2, so don't penalize them with color hist
+            combined = best_zncc if ignore_color else (0.88 * best_zncc + 0.12 * hist_sim)
             if combined > best_score:
                 second_score = best_score
                 best_score = combined

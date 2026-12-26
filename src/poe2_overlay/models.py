@@ -290,8 +290,18 @@ class SessionScanRecord:
     items_summary: list[dict] = field(default_factory=list)
 
 
-def _fmt_clean_number(val: float) -> str:
-    """Format currency amounts crisply without noisy trailing zeros (e.g. 1, 1.5, 30, 1.2k)."""
+def _fmt_clean_number(val: float, round_whole: bool = False) -> str:
+    """Format currency amounts crisply (whole integers when round_whole=True for F7 badges)."""
+    if round_whole:
+        if val >= 10000:
+            return f"{val / 1000.0:.0f}k"
+        if val >= 1000:
+            s = f"{val / 1000.0:.1f}k"
+            return s.replace(".0k", "k")
+        if val >= 0.5:
+            return f"{int(round(val)):,}"
+        return "<1"
+
     if val >= 10000:
         return f"{val / 1000.0:.1f}k".replace(".0k", "k")
     if val >= 100:
@@ -300,12 +310,11 @@ def _fmt_clean_number(val: float) -> str:
         s = f"{val:.1f}"
         return s[:-2] if s.endswith(".0") else s
     if val >= 1:
-        s = f"{val:.2f}".rstrip("0").rstrip(".")
-        return s
-    if val >= 0.1:
         s = f"{val:.1f}"
         return s[:-2] if s.endswith(".0") else s
-    return "<0.1"
+    if val >= 0.5:
+        return "1"
+    return "<1"
 
 
 def format_price_parts(
@@ -313,6 +322,7 @@ def format_price_parts(
     divine_value: float,
     display_unit: str = "auto",
     divine_per_mirror: float = 0.0,
+    round_whole: bool = False,
 ) -> tuple[str, str, str]:
     """Return (amount_str, currency_key, tier) for icon-based price rendering.
 
@@ -333,12 +343,12 @@ def format_price_parts(
 
     if display_unit == "auto" and is_mirror:
         mirror_val = divine_value / divine_per_mirror
-        return _fmt_clean_number(mirror_val), "mirror", tier
+        return _fmt_clean_number(mirror_val, round_whole=round_whole), "mirror", tier
 
     if display_unit == "divine" or (display_unit == "auto" and divine_value >= 0.8):
-        return _fmt_clean_number(divine_value), "divine", tier
+        return _fmt_clean_number(divine_value, round_whole=round_whole), "divine", tier
 
-    return _fmt_clean_number(exalted_value), "exalted", tier
+    return _fmt_clean_number(exalted_value, round_whole=round_whole), "exalted", tier
 
 
 def format_price(
