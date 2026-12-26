@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import time
 import webbrowser
 from pathlib import Path
@@ -233,6 +234,8 @@ class ControlPanelWindow(QMainWindow):
         self._zone_dialog: Optional[ZoneSelectorDialog] = None
         self._last_trade_url: str = ""
         self._last_ritual_sig: Optional[np.ndarray] = None
+        self._active_zone_types: set[str] = set()
+        self._ritual_closed_streak: int = 0
         self._last_alerted_jackpot: str = ""
 
         self.overlay = PriceOverlayWindow(
@@ -641,9 +644,14 @@ class ControlPanelWindow(QMainWindow):
         self.status_label.setText(f"Error cargando precios: {err}")
 
     def _poll_ritual_reroll(self) -> None:
-        """Auto-rescan Ritual Favours when the player clicks Reroll while overlay is showing."""
-        if not self.config.auto_scan_ritual_reroll or not self.overlay.has_scan_results:
+        """Auto-rescan Ritual Favours when the player clicks Reroll while Ritual badges are showing."""
+        if (
+            not self.config.auto_scan_ritual_reroll
+            or not self.overlay.has_scan_results
+            or "ritual" not in self._active_zone_types
+        ):
             self._last_ritual_sig = None
+            self._ritual_closed_streak = 0
             return
         if self.scanner is None or (self.config.only_when_poe2_focused and not is_poe2_foreground()):
             return
@@ -669,16 +677,23 @@ class ControlPanelWindow(QMainWindow):
             zone_type=rz.zone_type,
         )
         if not is_panel_open(screen_bgr, local):
-            self.overlay.clear_scan_results()
-            self._last_ritual_sig = None
+            self._ritual_closed_streak += 1
+            # Only clear if Ritual has been closed for 2 consecutive checks AND no other zone (Inventory/Stash) is shown
+            if self._ritual_closed_streak >= 2:
+                self._last_ritual_sig = None
+                self._ritual_closed_streak = 0
+                if self._active_zone_types == {"ritual"}:
+                    self.overlay.clear_scan_results()
+                    self._active_zone_types.clear()
             return
 
+        self._ritual_closed_streak = 0
         sig = compute_zone_signature(screen_bgr, local)
         if sig is None:
             return
         if self._last_ritual_sig is not None:
             diff = float(np.abs(sig - self._last_ritual_sig).mean())
-            if diff > 9.5:
+            if diff > 14.0:
                 self._last_ritual_sig = sig
                 self.trigger_grid_scan(silent_empty=True)
         else:
@@ -690,6 +705,7 @@ class ControlPanelWindow(QMainWindow):
         if not self.config.hold_to_show and self.overlay.has_scan_results:
             self.overlay.clear_scan_results()
             self._last_ritual_sig = None
+            self._active_zone_types.clear()
             return
         self.trigger_grid_scan()
 
@@ -697,17 +713,16 @@ class ControlPanelWindow(QMainWindow):
         if self.config.hold_to_show:
             self.overlay.clear_scan_results()
             self._last_ritual_sig = None
+            self._active_zone_types.clear()
 
     def trigger_grid_scan(self, silent_empty: bool = False) -> None:
         if self.scanner is None:
             self.overlay.show_toast("Cargando base de precios, espera un momento...")
             return
 
-        was_visible = self.overlay.isVisible()
-        if was_visible:
+        # On non-Windows (where WDA_EXCLUDEFROMCAPTURE isn't available), hide briefly while capturing
+        if sys.platform != "win32" and self.overlay.isVisible():
             self.overlay.hide()
-            from PyQt6.QtWidgets import QApplication
-
             QApplication.processEvents()
 
         try:
@@ -718,6 +733,7 @@ class ControlPanelWindow(QMainWindow):
 
         refined_zones: list[ScanZone] = []
         all_detections: list[DetectedItem] = []
+        active_types: set[str] = set()
 
         for zone in self.config.zones:
             if not zone.enabled:
@@ -744,6 +760,7 @@ class ControlPanelWindow(QMainWindow):
             )
             if zone.zone_type == "ritual" and dets:
                 self._last_ritual_sig = compute_zone_signature(screen_bgr, rz)
+                self._ritual_closed_streak = 0
 
             rz.x += ox
             rz.y += oy
@@ -753,9 +770,12 @@ class ControlPanelWindow(QMainWindow):
             if dets:
                 refined_zones.append(rz)
                 all_detections.extend(dets)
+                active_types.add(zone.zone_type)
                 rec = self.tracker.record_scan(rz.name, dets)
                 if rec is not None:
                     self._refresh_session_ui()
+
+        self._active_zone_types = active_types
 
         if all_detections:
             self.overlay.set_scan_results(refined_zones, all_detections)
@@ -773,6 +793,7 @@ class ControlPanelWindow(QMainWindow):
                     play_divine_chime()
         else:
             self.overlay.clear_scan_results()
+            self._active_zone_types.clear()
             if not silent_empty:
                 self.overlay.show_toast(
                     f"Sin ítems >= {self.config.min_exalted_to_show:.1f} ex en paneles abiertos "

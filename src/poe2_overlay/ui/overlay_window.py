@@ -31,7 +31,7 @@ RARITY_COLORS: dict[str, str] = {
 
 
 def _apply_windows_click_through(hwnd: int) -> None:
-    """Make window genuinely click-through and non-activating on Windows."""
+    """Make window click-through, non-activating, and excluded from screen capture on Windows."""
     if sys.platform != "win32" or not hwnd:
         return
     try:
@@ -40,10 +40,13 @@ def _apply_windows_click_through(hwnd: int) -> None:
         WS_EX_TRANSPARENT = 0x00000020
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_NOACTIVATE = 0x08000000
+        WDA_EXCLUDEFROMCAPTURE = 0x00000011
         user32 = ctypes.windll.user32
         ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         new_style = ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        # Keep overlay visible to the player's eyes while invisible to mss screen captures
+        user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
     except Exception:
         pass
 
@@ -105,6 +108,13 @@ class PriceOverlayWindow(QWidget):
         else:
             self.setGeometry(0, 0, 1920, 1080)
 
+    def _dpr(self) -> float:
+        dpr = float(self.devicePixelRatioF())
+        return dpr if dpr > 0.1 else 1.0
+
+    def _to_logical(self, px: float) -> int:
+        return int(round(px / self._dpr()))
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         _apply_windows_click_through(int(self.winId()))
@@ -129,6 +139,7 @@ class PriceOverlayWindow(QWidget):
         self._visible_badges = True
         if not self.isVisible():
             self.show()
+        self.raise_()
         self.update()
 
     def set_hover_result(self, result: ClipboardPriceResult, auto_hide_ms: int = 9000) -> None:
@@ -136,6 +147,7 @@ class PriceOverlayWindow(QWidget):
         self._hover_result = result
         if not self.isVisible():
             self.show()
+        self.raise_()
         self.update()
         if auto_hide_ms > 0:
             self._hover_timer.start(auto_hide_ms)
@@ -145,6 +157,7 @@ class PriceOverlayWindow(QWidget):
         self._status_toast = message
         if not self.isVisible():
             self.show()
+        self.raise_()
         self.update()
         self._toast_timer.start(duration_ms)
 
@@ -153,6 +166,7 @@ class PriceOverlayWindow(QWidget):
         self._jackpot_banner = message
         if not self.isVisible():
             self.show()
+        self.raise_()
         self.update()
         self._jackpot_timer.start(duration_ms)
 
@@ -224,8 +238,8 @@ class PriceOverlayWindow(QWidget):
             text = f" {zone.name} · {len(items)} ítems · Total: {tot_lbl} "
             tw = fm.horizontalAdvance(text) + 16
             th = fm.height() + 8
-            rx = zone.x
-            ry = max(6, zone.y - th - 6)
+            rx = self._to_logical(zone.x) - self.x()
+            ry = max(6, self._to_logical(zone.y) - self.y() - th - 6)
 
             bg = QColor("#0B0F19")
             bg.setAlpha(int(232 * self.badge_opacity))
@@ -245,6 +259,11 @@ class PriceOverlayWindow(QWidget):
         price_text, tier = format_price(det.total_exalted, det.total_divine, display_unit=self.display_unit)
         bg_hex, border_hex, text_hex, frame_alpha = TIER_COLORS.get(tier, TIER_COLORS["low"])
 
+        sx = self._to_logical(det.screen_x) - self.x()
+        sy = self._to_logical(det.screen_y) - self.y()
+        sw = max(14, self._to_logical(det.screen_w))
+        sh = max(14, self._to_logical(det.screen_h))
+
         if det.is_best_pick:
             frame_alpha = max(frame_alpha, 215)
             border_hex = "#FBBF24"
@@ -255,21 +274,21 @@ class PriceOverlayWindow(QWidget):
             pen_w = 2.6 if (tier == "divine" or det.is_best_pick) else (1.8 if tier == "high" else 1.2)
             painter.setPen(QPen(frame_color, pen_w))
             painter.drawRoundedRect(
-                QRectF(det.screen_x + 1.5, det.screen_y + 1.5, det.screen_w - 3, det.screen_h - 3),
+                QRectF(sx + 1.5, sy + 1.5, sw - 3, sh - 3),
                 4.0,
                 4.0,
             )
 
-        compact = det.screen_w < 34
+        compact = sw < 34
         price_font = QFont("Segoe UI", 7 if compact else (9 if det.grid_w >= 2 else 8), QFont.Weight.Bold)
         painter.setFont(price_font)
         fm = QFontMetrics(price_font)
 
         pill_text = price_text if (det.stack_size <= 1 or compact) else f"{price_text} ×{det.stack_size}"
-        pw = min(max(fm.horizontalAdvance(pill_text) + 10, 30 if compact else 38), max(det.screen_w + 22, 74))
+        pw = min(max(fm.horizontalAdvance(pill_text) + 10, 30 if compact else 38), max(sw + 22, 74))
         ph = fm.height() + 4
-        px = int(det.screen_x + (det.screen_w - pw) / 2)
-        py = int(det.screen_y + det.screen_h - ph - 2)
+        px = int(sx + (sw - pw) / 2)
+        py = int(sy + sh - ph - 2)
 
         bg = QColor(bg_hex)
         bg.setAlpha(int(242 * self.badge_opacity))
@@ -293,8 +312,8 @@ class PriceOverlayWindow(QWidget):
             tag_txt = "★ TOP"
             tw = tfm.horizontalAdvance(tag_txt) + 8
             th = tfm.height() + 2
-            tx = int(det.screen_x + (det.screen_w - tw) / 2)
-            ty = max(2, det.screen_y - th // 2)
+            tx = int(sx + (sw - tw) / 2)
+            ty = max(2, sy - th // 2)
             tpath = QPainterPath()
             tpath.addRoundedRect(QRectF(tx, ty, tw, th), 3.0, 3.0)
             painter.fillPath(tpath, QColor(127, 29, 29, 238))
@@ -306,12 +325,12 @@ class PriceOverlayWindow(QWidget):
             name_font = QFont("Segoe UI", 7, QFont.Weight.DemiBold)
             painter.setFont(name_font)
             nfm = QFontMetrics(name_font)
-            max_w = max(det.screen_w + 14, 72)
+            max_w = max(sw + 14, 72)
             elided = nfm.elidedText(det.entry.name, Qt.TextElideMode.ElideRight, max_w - 8)
             nw = nfm.horizontalAdvance(elided) + 8
             nh = nfm.height() + 3
-            nx = int(det.screen_x + (det.screen_w - nw) / 2)
-            ny = det.screen_y + 2
+            nx = int(sx + (sw - nw) / 2)
+            ny = sy + 2
 
             nbg = QColor("#090D16")
             nbg.setAlpha(int(215 * self.badge_opacity))
@@ -346,10 +365,12 @@ class PriceOverlayWindow(QWidget):
         w = min(w, 410)
         h = tfm.height() + pfm.height() + nfm.height() * 2 + 30
 
-        gx = min(max(12, res.screen_x + 18), self.width() - w - 12)
-        gy = res.screen_y - h - 14
+        lx = self._to_logical(res.screen_x) - self.x()
+        ly = self._to_logical(res.screen_y) - self.y()
+        gx = min(max(12, lx + 18), self.width() - w - 12)
+        gy = ly - h - 14
         if gy < 12:
-            gy = min(self.height() - h - 12, res.screen_y + 24)
+            gy = min(self.height() - h - 12, ly + 24)
 
         card_bg = QColor("#0B0F19")
         card_bg.setAlpha(int(244 * self.badge_opacity))

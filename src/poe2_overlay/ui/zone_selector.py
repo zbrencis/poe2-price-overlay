@@ -61,12 +61,13 @@ class ZoneSelectorDialog(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and self._origin is not None and self._current is not None:
             rect = QRect(self._origin, self._current).normalized()
             if rect.width() >= 60 and rect.height() >= 60:
+                dpr = float(self.devicePixelRatioF()) or 1.0
                 zone = ScanZone(
                     name=self.zone_name,
-                    x=rect.x() + self.x(),
-                    y=rect.y() + self.y(),
-                    width=rect.width(),
-                    height=rect.height(),
+                    x=int(round((rect.x() + self.x()) * dpr)),
+                    y=int(round((rect.y() + self.y()) * dpr)),
+                    width=int(round(rect.width() * dpr)),
+                    height=int(round(rect.height() * dpr)),
                     cols=self.cols,
                     rows=self.rows,
                     enabled=True,
