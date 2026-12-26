@@ -231,17 +231,33 @@ class GridItemScanner:
                     patch_raw = screen_bgr[y0:y1, x0:x1]
                     patch_norm = cv2.resize(patch_raw, (norm_w, norm_h), interpolation=cv2.INTER_AREA)
 
-                    best_tpl, best_score = self._match_patch_bucket(
+                    best_tpl, best_score, second_score, best_hist = self._match_patch_bucket(
                         patch_norm, bucket, coarse_w, coarse_h
                     )
                     if best_tpl is None:
                         continue
 
+                    mean_brightness = float(patch_norm.mean())
+                    dimmed = mean_brightness < 48.0
                     eff_thresh = match_threshold if (gw * gh) == 1 else max(0.60, match_threshold - 0.05)
-                    if best_score < eff_thresh:
+
+                    # On dimmed/desaturated unaffordable Ritual Favours items, allow lower combined score
+                    # ONLY when the runner-up margin is very large (>= 0.12)
+                    margin = best_score - second_score
+                    is_dimmed_ritual_match = (
+                        rz.zone_type == "ritual"
+                        and mean_brightness < 42.0
+                        and best_score >= 0.49
+                        and margin >= 0.12
+                    )
+
+                    if best_score < eff_thresh and not is_dimmed_ritual_match:
                         continue
 
-                    dimmed = float(patch_norm.mean()) < 48.0
+                    # Prevent Rare rings/amulets from falsely matching 1x1 Abyss/Currency icons with poor color agreement
+                    if (gw * gh) == 1 and best_score < 0.78 and best_hist < 0.35 and not is_dimmed_ritual_match:
+                        continue
+
                     stack_sz = 1
                     if read_stacks and gw == 1 and gh == 1 and best_tpl.entry.is_multipliable_stack:
                         stack_sz = self.stack_reader.read_stack_size(patch_raw)
@@ -293,20 +309,20 @@ class GridItemScanner:
         bucket: _ShapeBucket,
         coarse_w: int,
         coarse_h: int,
-    ) -> tuple[Optional[_PreparedTemplate], float]:
+    ) -> tuple[Optional[_PreparedTemplate], float, float, float]:
         """Two-stage matcher: fast BLAS shortlist -> exact multi-scale masked TM_CCOEFF_NORMED."""
         n_tpl = len(bucket.templates)
         if n_tpl == 0:
-            return None, 0.0
+            return None, 0.0, 0.0, 0.0
 
-        shortlist_k = 24 if (bucket.grid_w == 1 and bucket.grid_h == 1) else 12
+        shortlist_k = 28 if (bucket.grid_w == 1 and bucket.grid_h == 1) else 12
         if n_tpl > shortlist_k:
             c_patch = cv2.resize(patch_norm, (coarse_w, coarse_h), interpolation=cv2.INTER_AREA).astype(np.float32)
             c_means = c_patch.mean(axis=(0, 1), keepdims=True)
             p_vec = (c_patch - c_means).ravel()
             p_norm = float(np.linalg.norm(p_vec))
             if p_norm < 1e-4:
-                return None, 0.0
+                return None, 0.0, 0.0, 0.0
             p_vec /= p_norm
             coarse_scores = bucket.coarse_matrix @ p_vec
             top_idxs = np.argpartition(coarse_scores, -shortlist_k)[-shortlist_k:]
@@ -317,6 +333,8 @@ class GridItemScanner:
         # Stage 2: Exact multi-scale alpha-masked OpenCV ZNCC + HSV color sanity check
         best_tpl: Optional[_PreparedTemplate] = None
         best_score = 0.0
+        second_score = 0.0
+        best_hist = 0.0
 
         for tpl in shortlist:
             best_zncc = 0.0
@@ -341,7 +359,11 @@ class GridItemScanner:
 
             combined = 0.88 * best_zncc + 0.12 * hist_sim
             if combined > best_score:
+                second_score = best_score
                 best_score = combined
                 best_tpl = tpl
+                best_hist = hist_sim
+            elif combined > second_score:
+                second_score = combined
 
-        return best_tpl, best_score
+        return best_tpl, best_score, second_score, best_hist

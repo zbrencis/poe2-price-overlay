@@ -28,11 +28,13 @@ class OverlayConfig:
     hover_hotkey: str = "f8"  # Hover over any item -> Ctrl+C + price badge
     clear_hotkey: str = "escape"
     hold_to_show: bool = False  # False = toggle on press; True = show while held
-    min_exalted_to_show: float = 1.0
+    min_exalted_to_show: float = 0.0
     match_threshold: float = 0.68
     show_item_names: bool = True
     show_zone_totals: bool = True
-    badge_opacity: float = 0.92
+    badge_opacity: float = 0.96
+    badge_scale: float = 1.22  # 1.0 = Normal, 1.22 = Grande (default), 1.45 = Extra Grande
+    config_version: int = 2
     cache_ttl_minutes: int = 30
     auto_refresh_minutes: int = 30
     only_when_poe2_focused: bool = False
@@ -102,6 +104,7 @@ class OverlayConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "config_version": self.config_version,
             "league": self.league,
             "price_source": self.price_source,
             "display_unit": self.display_unit,
@@ -114,6 +117,7 @@ class OverlayConfig:
             "show_item_names": self.show_item_names,
             "show_zone_totals": self.show_zone_totals,
             "badge_opacity": self.badge_opacity,
+            "badge_scale": self.badge_scale,
             "cache_ttl_minutes": self.cache_ttl_minutes,
             "auto_refresh_minutes": self.auto_refresh_minutes,
             "only_when_poe2_focused": self.only_when_poe2_focused,
@@ -132,7 +136,17 @@ class OverlayConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "OverlayConfig":
         zones = [ScanZone.from_dict(z) for z in data.get("zones", [])]
+        cfg_ver = int(data.get("config_version", 1))
+        min_ex = float(data.get("min_exalted_to_show", cls.min_exalted_to_show))
+        opacity = float(data.get("badge_opacity", cls.badge_opacity))
+        # One-time migration from v1 defaults so sub-1 ex Ritual/Inventory items are visible immediately
+        if cfg_ver < 2:
+            if abs(min_ex - 1.0) < 1e-6:
+                min_ex = 0.0
+            if abs(opacity - 0.92) < 1e-6:
+                opacity = 0.96
         return cls(
+            config_version=2,
             league=str(data.get("league", cls.league)),
             price_source=str(data.get("price_source", cls.price_source)),
             display_unit=str(data.get("display_unit", cls.display_unit)),
@@ -140,11 +154,12 @@ class OverlayConfig:
             hover_hotkey=str(data.get("hover_hotkey", cls.hover_hotkey)),
             clear_hotkey=str(data.get("clear_hotkey", cls.clear_hotkey)),
             hold_to_show=bool(data.get("hold_to_show", cls.hold_to_show)),
-            min_exalted_to_show=float(data.get("min_exalted_to_show", cls.min_exalted_to_show)),
+            min_exalted_to_show=min_ex,
             match_threshold=float(data.get("match_threshold", cls.match_threshold)),
             show_item_names=bool(data.get("show_item_names", cls.show_item_names)),
             show_zone_totals=bool(data.get("show_zone_totals", cls.show_zone_totals)),
-            badge_opacity=float(data.get("badge_opacity", cls.badge_opacity)),
+            badge_opacity=opacity,
+            badge_scale=float(data.get("badge_scale", cls.badge_scale)),
             cache_ttl_minutes=int(data.get("cache_ttl_minutes", cls.cache_ttl_minutes)),
             auto_refresh_minutes=int(data.get("auto_refresh_minutes", cls.auto_refresh_minutes)),
             only_when_poe2_focused=bool(data.get("only_when_poe2_focused", cls.only_when_poe2_focused)),

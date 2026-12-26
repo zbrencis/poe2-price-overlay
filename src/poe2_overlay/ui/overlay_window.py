@@ -17,11 +17,11 @@ from .currency_icons import CurrencyIconCache
 
 # Tier palettes: (bg_top, bg_bottom, border_hex, text_hex, highlight_frame_alpha)
 TIER_COLORS: dict[str, tuple[str, str, str, str, int]] = {
-    "mirror": ("#581C87", "#1E1B4B", "#E879F9", "#F5D0FE", 245),
-    "divine": ("#991B1B", "#450A0A", "#FBBF24", "#FEF08A", 235),
-    "high": ("#92400E", "#451A03", "#F59E0B", "#FEF3C7", 185),
-    "mid": ("#1E293B", "#0F172A", "#D97706", "#FDE68A", 120),
-    "low": ("#131A2A", "#090D16", "#475569", "#E2E8F0", 0),
+    "mirror": ("#6B21A8", "#2E1065", "#E879F9", "#FFFFFF", 250),
+    "divine": ("#991B1B", "#450A0A", "#FBBF24", "#FEF08A", 245),
+    "high": ("#B45309", "#451A03", "#FBBF24", "#FEF3C7", 215),
+    "mid": ("#1E3A5F", "#0F172A", "#FACC15", "#FEF08A", 170),
+    "low": ("#1A2438", "#0A0E18", "#94A3B8", "#FFFFFF", 85),
 }
 
 RARITY_COLORS: dict[str, str] = {
@@ -82,7 +82,8 @@ class PriceOverlayWindow(QWidget):
         display_unit: str = "auto",
         show_item_names: bool = True,
         show_zone_totals: bool = True,
-        badge_opacity: float = 0.92,
+        badge_opacity: float = 0.96,
+        badge_scale: float = 1.22,
         icon_cache: Optional[CurrencyIconCache] = None,
     ) -> None:
         super().__init__(None)
@@ -90,6 +91,7 @@ class PriceOverlayWindow(QWidget):
         self.show_item_names = show_item_names
         self.show_zone_totals = show_zone_totals
         self.badge_opacity = badge_opacity
+        self.badge_scale = max(0.85, min(1.65, float(badge_scale)))
         self.icon_cache = icon_cache or CurrencyIconCache()
         self.divine_per_mirror: float = 1500.0
 
@@ -177,11 +179,13 @@ class PriceOverlayWindow(QWidget):
         show_item_names: bool,
         show_zone_totals: bool,
         badge_opacity: float,
+        badge_scale: float = 1.22,
     ) -> None:
         self.display_unit = display_unit
         self.show_item_names = show_item_names
         self.show_zone_totals = show_zone_totals
         self.badge_opacity = badge_opacity
+        self.badge_scale = max(0.85, min(1.65, float(badge_scale)))
         self.update()
 
     def set_scan_results(self, zones: list[ScanZone], detections: list[DetectedItem]) -> None:
@@ -298,19 +302,33 @@ class PriceOverlayWindow(QWidget):
         path.addRoundedRect(rect, radius, radius)
         painter.fillPath(path, grad)
         bcol = QColor(border_hex)
-        bcol.setAlpha(min(255, alpha + 18))
+        bcol.setAlpha(min(255, alpha + 20))
         painter.setPen(QPen(bcol, border_w))
         painter.drawPath(path)
+
+    @staticmethod
+    def _draw_shadowed_text(
+        painter: QPainter,
+        rect: QRect,
+        align: Qt.AlignmentFlag,
+        text: str,
+        color_hex: str,
+    ) -> None:
+        painter.setPen(QColor(0, 0, 0, 230))
+        painter.drawText(rect.translated(1, 1), align, text)
+        painter.setPen(QColor(color_hex))
+        painter.drawText(rect, align, text)
 
     def _draw_zone_headers(self, painter: QPainter) -> None:
         by_zone: dict[str, list[DetectedItem]] = {}
         for d in self._detections:
             by_zone.setdefault(d.zone_name, []).append(d)
 
-        font = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        hdr_pt = max(9, int(round(9.5 * self.badge_scale)))
+        font = QFont("Segoe UI", hdr_pt, QFont.Weight.ExtraBold)
         painter.setFont(font)
         fm = QFontMetrics(font)
-        icon_sz = 16
+        icon_sz = max(16, int(round(17 * self.badge_scale)))
 
         for zone in self._zones:
             items = by_zone.get(zone.name, [])
@@ -322,7 +340,7 @@ class PriceOverlayWindow(QWidget):
                 else ("0", "exalted", "low")
             )
             prefix = f"{zone.name} · {len(items)} ítems · Total: {amt_str}"
-            tw = fm.horizontalAdvance(prefix) + icon_sz + 24
+            tw = fm.horizontalAdvance(prefix) + icon_sz + 26
             th = max(fm.height(), icon_sz) + 10
             rx = self._to_logical(zone.x) - self.x()
             ry = max(6, self._to_logical(zone.y) - self.y() - th - 6)
@@ -331,20 +349,25 @@ class PriceOverlayWindow(QWidget):
                 painter,
                 QRectF(rx, ry, tw, th),
                 6.0,
-                "#171F33",
-                "#0A0E18",
-                "#C9A25B",
-                1.4,
-                int(238 * self.badge_opacity),
+                "#1C263E",
+                "#0B101C",
+                "#EAB308",
+                1.8,
+                int(248 * self.badge_opacity),
             )
 
             text_w = fm.horizontalAdvance(prefix)
-            tx = rx + 10
-            painter.setPen(QColor("#F3E8C8"))
-            painter.drawText(QRect(tx, ry, text_w + 2, th), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, prefix)
+            tx = rx + 11
+            self._draw_shadowed_text(
+                painter,
+                QRect(tx, ry, text_w + 4, th),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                prefix,
+                "#FEF3C7",
+            )
 
             orb = self.icon_cache.get_pixmap(cur_key, icon_sz)
-            painter.drawPixmap(tx + text_w + 5, ry + (th - icon_sz) // 2, orb)
+            painter.drawPixmap(tx + text_w + 6, ry + (th - icon_sz) // 2, orb)
 
     def _draw_item_badge(self, painter: QPainter, det: DetectedItem) -> None:
         amt_str, cur_key, tier = format_price_parts(
@@ -361,100 +384,100 @@ class PriceOverlayWindow(QWidget):
         sh = max(14, self._to_logical(det.screen_h))
 
         if det.is_best_pick:
-            frame_alpha = max(frame_alpha, 225)
+            frame_alpha = max(frame_alpha, 235)
             border_hex = "#FBBF24" if tier != "mirror" else "#E879F9"
 
         if frame_alpha > 0:
-            # Subtle outer glow for Mirror / Divine / Best Pick
             if tier in ("mirror", "divine") or det.is_best_pick:
                 glow = QColor(border_hex)
-                glow.setAlpha(75)
-                painter.setPen(QPen(glow, 4.5))
+                glow.setAlpha(90)
+                painter.setPen(QPen(glow, 5.0))
                 painter.drawRoundedRect(QRectF(sx + 1.0, sy + 1.0, sw - 2, sh - 2), 5.0, 5.0)
             frame_color = QColor(border_hex)
             frame_color.setAlpha(frame_alpha)
-            pen_w = 2.4 if (tier in ("mirror", "divine") or det.is_best_pick) else (1.8 if tier == "high" else 1.2)
+            pen_w = 2.6 if (tier in ("mirror", "divine") or det.is_best_pick) else (2.0 if tier in ("high", "mid") else 1.2)
             painter.setPen(QPen(frame_color, pen_w))
             painter.drawRoundedRect(QRectF(sx + 1.5, sy + 1.5, sw - 3, sh - 3), 4.0, 4.0)
 
-        compact = sw < 36
-        price_font = QFont("Segoe UI", 7 if compact else (9 if det.grid_w >= 2 else 8), QFont.Weight.ExtraBold)
+        compact = sw < 32
+        base_pt = 7.5 if compact else (9.5 if det.grid_w >= 2 else 8.5)
+        scaled_pt = max(7, int(round(base_pt * self.badge_scale)))
+        price_font = QFont("Segoe UI", scaled_pt, QFont.Weight.ExtraBold)
         painter.setFont(price_font)
         fm = QFontMetrics(price_font)
 
         num_text = f"{amt_str}+" if (det.entry.category.startswith("Unique") and not compact) else amt_str
-        icon_sz = 11 if compact else (15 if det.grid_w >= 2 else 14)
+        base_icon = 12 if compact else (16 if det.grid_w >= 2 else 15)
+        icon_sz = max(12, int(round(base_icon * self.badge_scale)))
         gap = 3
         text_w = fm.horizontalAdvance(num_text)
         content_w = text_w + gap + icon_sz
 
-        pw = max(content_w + 10, 32 if compact else 42)
-        ph = max(fm.height(), icon_sz) + 5
+        pw = max(content_w + 12, 36 if compact else 48)
+        ph = max(fm.height(), icon_sz) + 6
         px = int(sx + (sw - pw) / 2)
         py = int(sy + sh - ph - 2)
 
         self._fill_gradient_pill(
             painter,
             QRectF(px, py, pw, ph),
-            5.0,
+            5.5,
             bg_top,
             bg_bot,
             border_hex,
-            1.6 if (tier in ("mirror", "divine", "high") or det.is_best_pick) else 1.1,
-            int(244 * self.badge_opacity),
+            2.0 if (tier in ("mirror", "divine", "high") or det.is_best_pick) else 1.5,
+            int(250 * self.badge_opacity),
         )
 
-        # Draw centered: [number] [official currency orb icon]
+        # Draw centered: [high-contrast shadowed number] [official currency orb icon]
         start_x = px + (pw - content_w) // 2
-        painter.setPen(QColor(text_hex))
-        painter.drawText(
-            QRect(start_x, py, text_w + 2, ph),
+        self._draw_shadowed_text(
+            painter,
+            QRect(start_x, py, text_w + 3, ph),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             num_text,
+            text_hex,
         )
         orb = self.icon_cache.get_pixmap(cur_key, icon_sz)
         painter.drawPixmap(start_x + text_w + gap, py + (ph - icon_sz) // 2, orb)
 
         # Compact stack badge (×20) in top-right when stacked
         if det.stack_size > 1 and not compact:
-            st_font = QFont("Segoe UI", 7, QFont.Weight.Bold)
+            st_font = QFont("Segoe UI", max(7, int(round(7.5 * self.badge_scale))), QFont.Weight.ExtraBold)
             painter.setFont(st_font)
             sfm = QFontMetrics(st_font)
             st_txt = f"×{det.stack_size}"
-            stw = sfm.horizontalAdvance(st_txt) + 6
-            sth = sfm.height() + 1
+            stw = sfm.horizontalAdvance(st_txt) + 7
+            sth = sfm.height() + 2
             stx = sx + sw - stw - 2
             sty = sy + 2
-            self._fill_gradient_pill(painter, QRectF(stx, sty, stw, sth), 3.0, "#1E293B", "#090D16", "#94A3B8", 0.9, 225)
-            painter.setPen(QColor("#F8FAFC"))
-            painter.drawText(QRect(stx, sty, stw, sth), Qt.AlignmentFlag.AlignCenter, st_txt)
+            self._fill_gradient_pill(painter, QRectF(stx, sty, stw, sth), 3.5, "#1E293B", "#090D16", "#CBD5E1", 1.1, 240)
+            self._draw_shadowed_text(painter, QRect(stx, sty, stw, sth), Qt.AlignmentFlag.AlignCenter, st_txt, "#FFFFFF")
 
         # Best pick / item name micro-tag at top
         if det.is_best_pick and not compact:
-            tag_font = QFont("Segoe UI", 7, QFont.Weight.ExtraBold)
+            tag_font = QFont("Segoe UI", max(7, int(round(7.5 * self.badge_scale))), QFont.Weight.ExtraBold)
             painter.setFont(tag_font)
             tfm = QFontMetrics(tag_font)
             tag_txt = "★ TOP"
-            tw = tfm.horizontalAdvance(tag_txt) + 10
-            th = tfm.height() + 3
+            tw = tfm.horizontalAdvance(tag_txt) + 12
+            th = tfm.height() + 4
             tx = int(sx + (sw - tw) / 2)
             ty = max(2, sy - th // 2)
-            self._fill_gradient_pill(painter, QRectF(tx, ty, tw, th), 4.0, "#991B1B", "#450A0A", "#FBBF24", 1.1, 242)
-            painter.setPen(QColor("#FEF08A"))
-            painter.drawText(QRect(tx, ty, tw, th), Qt.AlignmentFlag.AlignCenter, tag_txt)
+            self._fill_gradient_pill(painter, QRectF(tx, ty, tw, th), 4.5, "#B91C1C", "#450A0A", "#FBBF24", 1.4, 248)
+            self._draw_shadowed_text(painter, QRect(tx, ty, tw, th), Qt.AlignmentFlag.AlignCenter, tag_txt, "#FEF08A")
         elif self.show_item_names and not compact and (det.grid_w >= 2 or tier in ("mirror", "divine", "high")):
-            name_font = QFont("Segoe UI", 7, QFont.Weight.DemiBold)
+            name_font = QFont("Segoe UI", max(7, int(round(7.2 * self.badge_scale))), QFont.Weight.Bold)
             painter.setFont(name_font)
             nfm = QFontMetrics(name_font)
-            max_w = max(sw + 14, 72)
+            max_w = max(sw + 18, 82)
             elided = nfm.elidedText(det.entry.name, Qt.TextElideMode.ElideRight, max_w - 8)
-            nw = nfm.horizontalAdvance(elided) + 8
+            nw = nfm.horizontalAdvance(elided) + 10
             nh = nfm.height() + 3
             nx = int(sx + (sw - nw) / 2)
             ny = sy + 2
-            self._fill_gradient_pill(painter, QRectF(nx, ny, nw, nh), 3.0, "#131A2A", "#090D16", "#334155", 0.9, int(220 * self.badge_opacity))
-            painter.setPen(QColor("#E5E7EB"))
-            painter.drawText(QRect(nx, ny, nw, nh), Qt.AlignmentFlag.AlignCenter, elided)
+            self._fill_gradient_pill(painter, QRectF(nx, ny, nw, nh), 3.5, "#182236", "#090D16", "#64748B", 1.0, int(235 * self.badge_opacity))
+            self._draw_shadowed_text(painter, QRect(nx, ny, nw, nh), Qt.AlignmentFlag.AlignCenter, elided, "#F8FAFC")
 
     def _draw_hover_card(self, painter: QPainter, res: ClipboardPriceResult) -> None:
         _, _, border_hex, text_hex, _ = TIER_COLORS.get(res.tier, TIER_COLORS["low"])

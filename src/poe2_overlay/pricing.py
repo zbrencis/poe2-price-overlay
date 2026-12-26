@@ -168,9 +168,9 @@ class PriceCatalog:
     def visual_candidates(self, min_exalted: float = 0.0) -> list[PriceEntry]:
         """Deduplicated non-corrupted entries with icons suitable for CV matching.
 
-        For items that share an exact icon_url (e.g. unique variants or base variants),
-        groups by icon_url and keeps a representative entry (highest value non-corrupted
-        or highest listing count).
+        For items that share an exact icon_url (e.g. Exalted Orb vs Perfect Exalted Orb),
+        prefers the common base currency rather than the ultra-rare Perfect/Greater tier,
+        and excludes UncutGems (where Lv 1..20 all share one icon and require Ctrl+C/F8).
         """
         by_icon: dict[str, list[PriceEntry]] = {}
         for entry in self.entries:
@@ -178,12 +178,24 @@ class PriceCatalog:
                 continue
             if entry.corrupted:
                 continue
+            if entry.category == "UncutGems":
+                continue
             by_icon.setdefault(entry.icon_url, []).append(entry)
 
         result: list[PriceEntry] = []
         for url, group in by_icon.items():
-            # Pick entry with most listings (most representative market price); break ties by value
-            group.sort(key=lambda e: (e.listing_count, e.volume_primary, e.exalted_value), reverse=True)
+            if len(group) > 1:
+                def _rep_rank(e: PriceEntry) -> tuple[int, int, float, float]:
+                    low_name = e.name.strip().lower()
+                    is_rare_tier = 1 if low_name.startswith(("perfect ", "greater ")) else 0
+                    # Prefer non-Perfect/Greater base item, then higher listing/volume, then conservative lower price
+                    return (
+                        1 - is_rare_tier,
+                        e.listing_count,
+                        e.volume_primary,
+                        -e.exalted_value if e.category == "Currency" else e.exalted_value,
+                    )
+                group.sort(key=_rep_rank, reverse=True)
             best = group[0]
             if best.exalted_value >= min_exalted:
                 result.append(best)

@@ -306,6 +306,7 @@ class ControlPanelWindow(QMainWindow):
             show_item_names=config.show_item_names,
             show_zone_totals=config.show_zone_totals,
             badge_opacity=config.badge_opacity,
+            badge_scale=config.badge_scale,
             icon_cache=self.currency_icons,
         )
         self.price_popup = PriceCheckPopup(self.trade_client, icon_cache=self.currency_icons)
@@ -432,6 +433,19 @@ class ControlPanelWindow(QMainWindow):
         self.min_ex_spin.setValue(self.config.min_exalted_to_show)
         self.min_ex_spin.valueChanged.connect(self._on_settings_changed)
         econ_form.addRow("Precio mínimo:", self.min_ex_spin)
+
+        self.badge_scale_combo = QComboBox()
+        self.badge_scale_combo.addItem("Normal (compacto)", 1.0)
+        self.badge_scale_combo.addItem("Grande (recomendado)", 1.22)
+        self.badge_scale_combo.addItem("Extra Grande", 1.45)
+        best_idx = 1
+        for i in range(self.badge_scale_combo.count()):
+            if abs(float(self.badge_scale_combo.itemData(i)) - self.config.badge_scale) < 0.08:
+                best_idx = i
+                break
+        self.badge_scale_combo.setCurrentIndex(best_idx)
+        self.badge_scale_combo.currentIndexChanged.connect(self._on_settings_changed)
+        econ_form.addRow("Tamaño etiquetas:", self.badge_scale_combo)
 
         self.refresh_btn = QPushButton("Actualizar precios ahora")
         self.refresh_btn.clicked.connect(lambda: self.refresh_prices(force=True))
@@ -645,6 +659,7 @@ class ControlPanelWindow(QMainWindow):
         self.config.price_source = new_source
         self.config.display_unit = str(self.unit_combo.currentData() or "auto")
         self.config.min_exalted_to_show = float(self.min_ex_spin.value())
+        self.config.badge_scale = float(self.badge_scale_combo.currentData() or 1.22)
         self.config.auto_detect_open_panels = self.auto_panel_cb.isChecked()
         self.config.auto_scan_ritual_reroll = self.ritual_reroll_cb.isChecked()
         self.config.read_stack_sizes = self.stacks_cb.isChecked()
@@ -661,6 +676,7 @@ class ControlPanelWindow(QMainWindow):
             show_item_names=self.config.show_item_names,
             show_zone_totals=self.config.show_zone_totals,
             badge_opacity=self.config.badge_opacity,
+            badge_scale=self.config.badge_scale,
         )
         if league_or_source_changed and self._loader is None:
             self.refresh_prices(force=False)
