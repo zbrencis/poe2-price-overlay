@@ -43,6 +43,14 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Read package version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = python -c "import sys; sys.path.insert(0, 'src'); import poe2_overlay; print(poe2_overlay.__version__)"
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Building version: $v"
+
       - name: Install Windows runtime & build dependencies
         run: |
           python -m pip install --upgrade pip
@@ -64,11 +72,13 @@ jobs:
       - name: Create Portable ZIP
         shell: pwsh
         run: |
-          Compress-Archive -Path dist\PoE2PriceOverlay\* -DestinationPath dist\PoE2PriceOverlay-Portable-v2.0.1.zip -Force
+          $v = "${{ steps.ver.outputs.version }}"
+          Compress-Archive -Path dist\PoE2PriceOverlay\* -DestinationPath "dist\PoE2PriceOverlay-Portable-v$v.zip" -Force
 
       - name: Compile Windows Installer (Inno Setup 6)
         shell: pwsh
         run: |
+          $v = "${{ steps.ver.outputs.version }}"
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $iscc) {
             $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -79,13 +89,13 @@ jobs:
               $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
             }
           }
-          & $iscc installer\poe2_overlay.iss
+          & $iscc "/DMyAppVersion=$v" installer\poe2_overlay.iss
           Get-ChildItem dist\installer
 
       - name: Upload Windows Installer & Portable ZIP Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PoE2PriceOverlay-Windows-v2.0.1
+          name: PoE2PriceOverlay-Windows-v${{ steps.ver.outputs.version }}
           path: |
             dist/installer/PoE2PriceOverlay-Setup-*.exe
             dist/PoE2PriceOverlay-Portable-*.zip

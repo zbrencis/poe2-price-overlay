@@ -2,9 +2,10 @@
 
 Overlay híbrido, ligero y **100% pasivo** (sin lectura de memoria del juego, compatible con los ToS de GGG) para **Path of Exile 2** en Windows que muestra el **precio estimado directamente sobre cada ítem** en **Ritual Favours**, **Inventario**, **Stash Normal (12×12)** y **Stash Quad (24×24)**.
 
-## Novedades de v2.0
+## Novedades de v2.1
 
-- **Instalador nativo de Windows (`PoE2PriceOverlay-Setup-v2.0.0.exe`)** sin requerir permisos de administrador, con icono personalizado, acceso directo en el Escritorio, inicio automático opcional y desinstalador limpio (compilado automáticamente en GitHub Releases).
+- **Auto-actualizador en 1 clic dentro de la app**: comprueba automáticamente si hay una nueva versión en GitHub Releases, muestra un botón **"Actualizar ahora (1 clic)"** con barra de progreso, instala en silencio y reinicia el overlay actualizado sin volver a entrar al navegador.
+- **Instalador nativo de Windows (`PoE2PriceOverlay-Setup.exe`)** sin requerir permisos de administrador, con icono personalizado, acceso directo en el Escritorio, inicio automático opcional y desinstalador limpio (compilado automáticamente en GitHub Releases).
 - **Auto-detección de paneles abiertos**: detecta automáticamente si Ritual, Inventario o Stash están abiertos y omite ventanas cerradas.
 - **Auto-reescaneo al rerollear Ritual Favours**: mientras el overlay está visible, detecta el cambio de ítems tras pulsar *Reroll* y actualiza los precios automáticamente.
 - **Alerta de Jackpot `≥ 1 Divine` + marca `★ TOP`**: alerta sonora y banner dorado cuando aparece un ítem de 1 Divine o más, y destaca el mejor pick de cada ventana.

@@ -128,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.self_check:
-        from . import alerts, clipboard_parser, config, grid_detector, hotkeys, models, pricing, scanner, screen_capture, session_tracker, stack_reader, trade_api
+        from . import alerts, clipboard_parser, config, grid_detector, hotkeys, models, pricing, scanner, screen_capture, session_tracker, stack_reader, trade_api, updater
         from .ui import control_panel, overlay_window, zone_selector
 
         _ = (
@@ -144,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             session_tracker,
             stack_reader,
             trade_api,
+            updater,
             control_panel,
             overlay_window,
             zone_selector,

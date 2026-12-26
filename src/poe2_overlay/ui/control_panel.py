@@ -12,6 +12,7 @@ import numpy as np
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -24,6 +25,8 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QMainWindow,
     QMenu,
+    QMessageBox,
+    QProgressBar,
     QPushButton,
     QSystemTrayIcon,
     QTabWidget,
@@ -31,6 +34,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..alerts import find_divine_jackpots, play_divine_chime
 from ..clipboard_parser import price_clipboard_item
 from ..config import OverlayConfig
@@ -42,6 +46,7 @@ from ..scanner import GridItemScanner
 from ..screen_capture import capture_screen_bgr, get_cursor_pos, get_primary_screen_size, is_poe2_foreground
 from ..session_tracker import SessionLootTracker
 from ..trade_api import PoE2TradeClient
+from ..updater import UpdateInfo, check_for_update, download_installer, launch_silent_installer
 from .overlay_window import PriceOverlayWindow
 from .zone_selector import ZoneSelectorDialog
 
@@ -173,6 +178,37 @@ class _PriceLoaderThread(QThread):
             self.failed.emit(str(exc))
 
 
+class _UpdateCheckThread(QThread):
+    checked = pyqtSignal(object)  # UpdateInfo
+    failed = pyqtSignal(str)
+
+    def run(self) -> None:
+        try:
+            info = check_for_update(__version__)
+            self.checked.emit(info)
+        except Exception as exc:
+            logger.debug("Update check failed: %s", exc)
+            self.failed.emit(str(exc))
+
+
+class _UpdateDownloadThread(QThread):
+    progress = pyqtSignal(int, int)  # downloaded_bytes, total_bytes
+    downloaded = pyqtSignal(str)     # installer_path
+    failed = pyqtSignal(str)
+
+    def __init__(self, info: UpdateInfo) -> None:
+        super().__init__()
+        self.info = info
+
+    def run(self) -> None:
+        try:
+            path = download_installer(self.info, progress_cb=self.progress.emit)
+            self.downloaded.emit(str(path))
+        except Exception as exc:
+            logger.exception("Update download failed")
+            self.failed.emit(str(exc))
+
+
 class ControlPanelWindow(QMainWindow):
     """Main v2 control window coordinating hotkeys, CV scanner, Trade2 live hover, Ritual watcher, and loot tracker."""
 
@@ -190,6 +226,10 @@ class ControlPanelWindow(QMainWindow):
         self.catalog: Optional[PriceCatalog] = None
         self.scanner: Optional[GridItemScanner] = None
         self._loader: Optional[_PriceLoaderThread] = None
+        self._update_checker: Optional[_UpdateCheckThread] = None
+        self._update_downloader: Optional[_UpdateDownloadThread] = None
+        self._pending_update: Optional[UpdateInfo] = None
+        self._manual_update_check: bool = False
         self._zone_dialog: Optional[ZoneSelectorDialog] = None
         self._last_trade_url: str = ""
         self._last_ritual_sig: Optional[np.ndarray] = None
@@ -202,9 +242,9 @@ class ControlPanelWindow(QMainWindow):
             badge_opacity=config.badge_opacity,
         )
 
-        self.setWindowTitle("PoE 2 Price Overlay v2 — Ritual / Inventario / Stash / Trade2")
+        self.setWindowTitle(f"PoE 2 Price Overlay v{__version__} — Ritual / Inventario / Stash / Trade2")
         self.setWindowIcon(_make_tray_icon())
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(510)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self._build_ui()
@@ -213,6 +253,7 @@ class ControlPanelWindow(QMainWindow):
         self._start_hotkeys()
         self._setup_timers()
         self.refresh_prices(force=False)
+        QTimer.singleShot(2200, lambda: self.check_for_updates(manual=False))
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -220,9 +261,43 @@ class ControlPanelWindow(QMainWindow):
         layout = QVBoxLayout(root)
         layout.setSpacing(9)
 
-        title = QLabel("Path of Exile 2 — Overlay de Precios v2")
+        head_row = QHBoxLayout()
+        title = QLabel(f"Path of Exile 2 — Overlay de Precios v{__version__}")
         title.setStyleSheet("font-size: 15px; font-weight: 700; color: #F3D287;")
-        layout.addWidget(title)
+        head_row.addWidget(title)
+        head_row.addStretch(1)
+
+        self.check_update_btn = QPushButton("Buscar actualización")
+        self.check_update_btn.clicked.connect(lambda: self.check_for_updates(manual=True))
+        head_row.addWidget(self.check_update_btn)
+        layout.addLayout(head_row)
+
+        # Dynamic gold update banner (shown only when a newer release exists on GitHub)
+        self.update_banner = QWidget()
+        self.update_banner.setStyleSheet(
+            "background-color: #451A03; border: 1px solid #F59E0B; border-radius: 6px; padding: 4px;"
+        )
+        ub_lay = QHBoxLayout(self.update_banner)
+        ub_lay.setContentsMargins(8, 5, 8, 5)
+        self.update_banner_label = QLabel("")
+        self.update_banner_label.setStyleSheet("color: #FEF3C7; font-weight: 600; border: none;")
+        ub_lay.addWidget(self.update_banner_label)
+        ub_lay.addStretch(1)
+        self.install_update_btn = QPushButton("Actualizar ahora (1 clic)")
+        self.install_update_btn.setObjectName("primaryBtn")
+        self.install_update_btn.clicked.connect(self._start_update_download)
+        ub_lay.addWidget(self.install_update_btn)
+        self.update_banner.hide()
+        layout.addWidget(self.update_banner)
+
+        self.update_progress = QProgressBar()
+        self.update_progress.setTextVisible(True)
+        self.update_progress.setStyleSheet(
+            "QProgressBar { border: 1px solid #C9A25B; border-radius: 4px; background: #111827; color: #FEF3C7; height: 18px; text-align: center; }"
+            "QProgressBar::chunk { background-color: #B45309; }"
+        )
+        self.update_progress.hide()
+        layout.addWidget(self.update_progress)
 
         self.status_label = QLabel("Inicializando...")
         self.status_label.setObjectName("statusLabel")
@@ -423,11 +498,14 @@ class ControlPanelWindow(QMainWindow):
         act_scan.triggered.connect(self.trigger_grid_scan)
         act_refresh = QAction("Actualizar precios", self)
         act_refresh.triggered.connect(lambda: self.refresh_prices(force=True))
+        act_update = QAction("Buscar actualizaciones de la app", self)
+        act_update.triggered.connect(lambda: (self.showNormal(), self.check_for_updates(manual=True)))
         act_quit = QAction("Salir", self)
         act_quit.triggered.connect(self._quit_app)
         menu.addAction(act_show)
         menu.addAction(act_scan)
         menu.addAction(act_refresh)
+        menu.addAction(act_update)
         menu.addSeparator()
         menu.addAction(act_quit)
         self.tray.setContextMenu(menu)
@@ -805,6 +883,121 @@ class ControlPanelWindow(QMainWindow):
     def _open_trade_site(self) -> None:
         url = self._last_trade_url or f"https://www.pathofexile.com/trade2/search/poe2/{self.config.league}"
         webbrowser.open(url)
+
+    def check_for_updates(self, manual: bool = True) -> None:
+        if self._update_checker is not None and self._update_checker.isRunning():
+            return
+        self._manual_update_check = manual
+        if manual:
+            self.check_update_btn.setEnabled(False)
+            self.check_update_btn.setText("Buscando...")
+        self._update_checker = _UpdateCheckThread()
+        self._update_checker.checked.connect(self._on_update_checked)
+        self._update_checker.failed.connect(self._on_update_check_failed)
+        self._update_checker.start()
+
+    def _on_update_checked(self, info: UpdateInfo) -> None:
+        self._update_checker = None
+        self.check_update_btn.setEnabled(True)
+        self.check_update_btn.setText("Buscar actualización")
+
+        if info.is_update_available:
+            self._pending_update = info
+            size_mb = info.installer_size_bytes / (1024 * 1024) if info.installer_size_bytes else 0.0
+            size_txt = f" ({size_mb:.0f} MB)" if size_mb > 0 else ""
+            self.update_banner_label.setText(f"Nueva versión v{info.latest_version} disponible{size_txt}")
+            self.update_banner.show()
+            self.overlay.show_toast(f"Actualización disponible: v{info.latest_version} (abre el panel para actualizar)")
+            if self._manual_update_check:
+                reply = QMessageBox.question(
+                    self,
+                    "Actualización disponible",
+                    f"Hay una nueva versión disponible: v{info.latest_version} (actual: v{info.current_version}).\n\n"
+                    f"¿Quieres descargar e instalarla automáticamente ahora? La app se reiniciará sola al terminar.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    self._start_update_download()
+        elif self._manual_update_check:
+            self.status_label.setText(f"Ya tienes la última versión instalada (v{info.current_version}).")
+            QMessageBox.information(
+                self,
+                "Sin actualizaciones",
+                f"Ya estás usando la versión más reciente (v{info.current_version}).",
+            )
+
+    def _on_update_check_failed(self, err: str) -> None:
+        self._update_checker = None
+        self.check_update_btn.setEnabled(True)
+        self.check_update_btn.setText("Buscar actualización")
+        if self._manual_update_check:
+            self.status_label.setText(f"No se pudo comprobar actualizaciones: {err}")
+
+    def _start_update_download(self) -> None:
+        if self._pending_update is None:
+            self.check_for_updates(manual=True)
+            return
+        if self._update_downloader is not None and self._update_downloader.isRunning():
+            return
+
+        if not self._pending_update.installer_url:
+            webbrowser.open(self._pending_update.release_url)
+            return
+
+        self.install_update_btn.setEnabled(False)
+        self.check_update_btn.setEnabled(False)
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(0)
+        self.update_progress.setFormat(f"Descargando v{self._pending_update.latest_version}... 0%")
+        self.update_progress.show()
+        self.status_label.setText(f"Descargando instalador v{self._pending_update.latest_version}...")
+
+        self._update_downloader = _UpdateDownloadThread(self._pending_update)
+        self._update_downloader.progress.connect(self._on_update_progress)
+        self._update_downloader.downloaded.connect(self._on_update_downloaded)
+        self._update_downloader.failed.connect(self._on_update_download_failed)
+        self._update_downloader.start()
+
+    def _on_update_progress(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            pct = min(100, int((downloaded * 100) / total))
+            self.update_progress.setValue(pct)
+            dl_mb = downloaded / (1024 * 1024)
+            tot_mb = total / (1024 * 1024)
+            self.update_progress.setFormat(f"Descargando... {pct}% ({dl_mb:.1f} / {tot_mb:.1f} MB)")
+        else:
+            dl_mb = downloaded / (1024 * 1024)
+            self.update_progress.setFormat(f"Descargando... {dl_mb:.1f} MB")
+
+    def _on_update_downloaded(self, installer_path: str) -> None:
+        self._update_downloader = None
+        self.update_progress.setValue(100)
+        self.update_progress.setFormat("Instalando actualización y reiniciando...")
+        self.status_label.setText("Instalando actualización en silencio... La app se abrirá sola en segundos.")
+        QApplication.processEvents()
+        try:
+            launch_silent_installer(Path(installer_path))
+            self._quit_app()
+            QApplication.quit()
+        except Exception as exc:
+            self._on_update_download_failed(str(exc))
+
+    def _on_update_download_failed(self, err: str) -> None:
+        self._update_downloader = None
+        self.install_update_btn.setEnabled(True)
+        self.check_update_btn.setEnabled(True)
+        self.update_progress.hide()
+        self.status_label.setText(f"Error al actualizar: {err}")
+        if self._pending_update and self._pending_update.release_url:
+            reply = QMessageBox.warning(
+                self,
+                "Error en actualización automática",
+                f"No se pudo completar la actualización automática:\n{err}\n\n¿Abrir la página de descarga en el navegador?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                webbrowser.open(self._pending_update.release_url)
 
     def _quit_app(self) -> None:
         self._ritual_watcher.stop()

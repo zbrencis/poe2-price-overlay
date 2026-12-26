@@ -262,3 +262,37 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     assert loaded.min_exalted_to_show == 5.0
     assert loaded.read_stack_sizes is True
     assert loaded.auto_detect_open_panels is True
+
+
+def test_updater_semver_and_release_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from poe2_overlay import updater
+
+    assert updater.parse_semver("v2.1.0") == (2, 1, 0)
+    assert updater.is_newer_version("v2.1.0", "2.0.1") is True
+    assert updater.is_newer_version("v2.1.0", "2.1.0") is False
+    assert updater.is_newer_version("2.0.1", "2.1.0") is False
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "tag_name": "v2.2.0",
+                "html_url": "https://github.com/zbrencis/poe2-price-overlay/releases/tag/v2.2.0",
+                "body": "Mejoras",
+                "assets": [
+                    {
+                        "name": "PoE2PriceOverlay-Setup-v2.2.0.exe",
+                        "browser_download_url": "https://example.com/Setup.exe",
+                        "size": 70000000,
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(updater.requests, "get", lambda *a, **kw: _FakeResp())
+    info = updater.check_for_update(current_version="2.1.0")
+    assert info.is_update_available is True
+    assert info.latest_version == "2.2.0"
+    assert info.installer_url == "https://example.com/Setup.exe"
+

@@ -1,6 +1,8 @@
 ; Inno Setup 6 Script for PoE 2 Price Overlay v2
 #define MyAppName "PoE 2 Price Overlay"
-#define MyAppVersion "2.0.1"
+#ifndef MyAppVersion
+  #define MyAppVersion "2.1.0"
+#endif
 #define MyAppPublisher "PoE2 Price Overlay"
 #define MyAppExeName "PoE2PriceOverlay.exe"
 
@@ -14,6 +16,8 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+CloseApplications=yes
+CloseApplicationsFilter=*.exe
 OutputDir=..\dist\installer
 OutputBaseFilename=PoE2PriceOverlay-Setup-v{#MyAppVersion}
 SetupIconFile=..\assets\icon.ico
@@ -44,3 +48,4 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Ejecutar {#MyAppName} ahora"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
