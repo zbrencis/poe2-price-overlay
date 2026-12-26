@@ -4,7 +4,8 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
 hidden_imports = (
-    collect_submodules("pynput")
+    collect_submodules("poe2_overlay")
+    + collect_submodules("pynput")
     + ["mss", "pyperclip", "cv2", "PIL", "requests"]
 )
 
@@ -12,7 +13,7 @@ icon_path = Path("assets/icon.ico")
 datas = [("assets", "assets")] if Path("assets").exists() else []
 
 a = Analysis(
-    ["src/poe2_overlay/main.py"],
+    ["launcher.py"],
     pathex=["src"],
     binaries=[],
     datas=datas,

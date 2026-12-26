@@ -118,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threshold", type=float, default=0.68, help="Umbral de confianza visual (0-1)")
     parser.add_argument("--refresh", action="store_true", help="Forzar actualización de precios desde la API")
     parser.add_argument("--data-dir", default="", help="Carpeta personalizada de caché y configuración")
+    parser.add_argument("--self-check", action="store_true", help="Verifica imports y sale con código 0")
     parser.add_argument("--debug", action="store_true", help="Activar logs detallados")
     args = parser.parse_args(argv)
 
@@ -125,6 +126,29 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+
+    if args.self_check:
+        from . import alerts, clipboard_parser, config, grid_detector, hotkeys, models, pricing, scanner, screen_capture, session_tracker, stack_reader, trade_api
+        from .ui import control_panel, overlay_window, zone_selector
+
+        _ = (
+            alerts,
+            clipboard_parser,
+            config,
+            grid_detector,
+            hotkeys,
+            models,
+            pricing,
+            scanner,
+            screen_capture,
+            session_tracker,
+            stack_reader,
+            trade_api,
+            control_panel,
+            overlay_window,
+            zone_selector,
+        )
+        return 0
 
     if args.test_image:
         return _run_headless_image_test(args)

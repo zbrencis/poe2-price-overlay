@@ -49,14 +49,22 @@ jobs:
           pip install -r requirements.txt
 
       - name: Build PoE2PriceOverlay.exe with PyInstaller
+        shell: pwsh
         run: |
           pyinstaller --noconfirm --clean poe2_overlay.spec
-          Test-Path dist\PoE2PriceOverlay\PoE2PriceOverlay.exe
+          if (-not (Test-Path dist\PoE2PriceOverlay\PoE2PriceOverlay.exe)) { throw "EXE not found" }
+
+      - name: Smoke-test frozen Windows executable imports & startup
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\PoE2PriceOverlay\PoE2PriceOverlay.exe" -ArgumentList "--self-check" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Frozen EXE self-check failed with exit code $($p.ExitCode)" }
+          Write-Host "Frozen EXE self-check PASSED (exit code 0)"
 
       - name: Create Portable ZIP
         shell: pwsh
         run: |
-          Compress-Archive -Path dist\PoE2PriceOverlay\* -DestinationPath dist\PoE2PriceOverlay-Portable-v2.0.0.zip -Force
+          Compress-Archive -Path dist\PoE2PriceOverlay\* -DestinationPath dist\PoE2PriceOverlay-Portable-v2.0.1.zip -Force
 
       - name: Compile Windows Installer (Inno Setup 6)
         shell: pwsh
@@ -77,7 +85,7 @@ jobs:
       - name: Upload Windows Installer & Portable ZIP Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PoE2PriceOverlay-Windows-v2.0.0
+          name: PoE2PriceOverlay-Windows-v2.0.1
           path: |
             dist/installer/PoE2PriceOverlay-Setup-*.exe
             dist/PoE2PriceOverlay-Portable-*.zip
