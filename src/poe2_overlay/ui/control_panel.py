@@ -41,13 +41,14 @@ from ..clipboard_parser import parse_poe2_clipboard, price_clipboard_item
 from ..config import OverlayConfig
 from ..grid_detector import compute_zone_signature, is_panel_open
 from ..hotkeys import GlobalHotkeyManager, SENTINEL_TEXT, trigger_copy_and_read_clipboard
-from ..models import ClipboardPriceResult, DetectedItem, ScanZone, format_price
+from ..models import ClipboardPriceResult, DetectedItem, ScanZone, format_price, format_price_parts
 from ..pricing import PriceCatalog, PricingClient
 from ..scanner import GridItemScanner
 from ..screen_capture import capture_screen_bgr, get_cursor_pos, get_primary_screen_size, is_poe2_foreground
 from ..session_tracker import SessionLootTracker
 from ..trade_api import PoE2TradeClient
 from ..updater import UpdateInfo, check_for_update, download_installer, launch_silent_installer
+from .currency_icons import CurrencyIconCache
 from .overlay_window import PriceOverlayWindow
 from .price_check_popup import PriceCheckPopup
 from .zone_selector import ZoneSelectorDialog
@@ -299,13 +300,15 @@ class ControlPanelWindow(QMainWindow):
         self._last_alerted_jackpot: str = ""
         self._suppress_clipboard_until: float = 0.0
 
+        self.currency_icons = CurrencyIconCache()
         self.overlay = PriceOverlayWindow(
             display_unit=config.display_unit,
             show_item_names=config.show_item_names,
             show_zone_totals=config.show_zone_totals,
             badge_opacity=config.badge_opacity,
+            icon_cache=self.currency_icons,
         )
-        self.price_popup = PriceCheckPopup(self.trade_client)
+        self.price_popup = PriceCheckPopup(self.trade_client, icon_cache=self.currency_icons)
         self.price_popup.trade_url_changed.connect(self._set_last_trade_url)
 
         self.setWindowTitle(f"PoE 2 Price Overlay v{__version__} — Ritual / Inventario / Stash / Trade2")
@@ -703,6 +706,8 @@ class ControlPanelWindow(QMainWindow):
     def _on_prices_loaded(self, catalog: PriceCatalog, scanner: GridItemScanner, leagues: list[str]) -> None:
         self.catalog = catalog
         self.scanner = scanner
+        self.currency_icons.load_from_catalog(catalog)
+        self.overlay.set_divine_per_mirror(catalog.rates.divine_per_mirror)
         self._loader = None
         self.refresh_btn.setEnabled(True)
 
@@ -869,9 +874,15 @@ class ControlPanelWindow(QMainWindow):
             jackpots = find_divine_jackpots(all_detections, self.config.divine_alert_threshold)
             if jackpots:
                 top = jackpots[0]
-                lbl, _ = format_price(top.total_exalted, top.total_divine, display_unit="divine")
+                mir_rate = self.catalog.rates.divine_per_mirror if self.catalog else 1500.0
+                amt, ckey, _ = format_price_parts(
+                    top.total_exalted,
+                    top.total_divine,
+                    display_unit="auto",
+                    divine_per_mirror=mir_rate,
+                )
                 key = f"{top.zone_name}:{top.entry.name}:{top.col},{top.row}"
-                self.overlay.show_jackpot_banner(f"★ JACKPOT: {top.entry.name} ({lbl}) ★")
+                self.overlay.show_jackpot_banner(f"★ JACKPOT: {top.entry.name} · {amt} ★", currency_key=ckey)
                 if self.config.divine_alert_sound and key != self._last_alerted_jackpot:
                     self._last_alerted_jackpot = key
                     play_divine_chime()
@@ -937,7 +948,8 @@ class ControlPanelWindow(QMainWindow):
             and parsed.rarity in {"Unique", "Rare", "Magic"}
         ):
             self.overlay.clear_hover_result()
-            base_floor_lbl = ""
+            base_floor_ex: Optional[float] = None
+            base_floor_div: Optional[float] = None
             if parsed.rarity == "Unique":
                 base_entry = self.catalog.lookup_by_name(
                     name=parsed.name,
@@ -945,11 +957,8 @@ class ControlPanelWindow(QMainWindow):
                     corrupted=True if parsed.corrupted else None,
                 )
                 if base_entry is not None:
-                    base_floor_lbl, _ = format_price(
-                        base_entry.exalted_value,
-                        base_entry.divine_value,
-                        display_unit=self.config.display_unit,
-                    )
+                    base_floor_ex = base_entry.exalted_value
+                    base_floor_div = base_entry.divine_value
             self.price_popup.open_for_item(
                 item=parsed,
                 league=self.catalog.league,
@@ -957,7 +966,8 @@ class ControlPanelWindow(QMainWindow):
                 screen_x=cx,
                 screen_y=cy,
                 display_unit=self.config.display_unit,
-                base_floor_label=base_floor_lbl,
+                base_floor_ex=base_floor_ex,
+                base_floor_div=base_floor_div,
             )
             self.status_label.setText(f"Price Check interactivo: {parsed.display_name}")
             return

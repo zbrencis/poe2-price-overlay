@@ -130,14 +130,15 @@ _EXPLICIT_FAMILY_GROUPS = ("explicit", "desecrated", "fractured", "crafted")
 
 
 def _normalize_mod_pattern(text: str) -> str:
-    """Convert a concrete mod line like '+85 to maximum Life (implicit)' into '# to maximum life'."""
+    """Convert a concrete mod line like '+85 to maximum Life (implicit)' or '# to ES (Local)' into '# to es'."""
+    cleaned = text.replace("\n", " ").strip()
     cleaned = re.sub(
-        r"\s*\((?:implicit|enchant|rune|fractured|desecrated|crafted|scourge|augmented)\)\s*$",
-        "",
-        text.strip(),
+        r"\s*\((?:implicit|enchant|rune|fractured|desecrated|crafted|scourge|augmented|local|global|unscalable)\)\s*",
+        " ",
+        cleaned,
         flags=re.I,
     )
-    cleaned = re.sub(r"\s*\(max\s+level\s+\d+\)\s*", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s*\(max\s+level\s+\d+\)\s*", " ", cleaned, flags=re.I)
     cleaned = _NUM_RE.sub("#", cleaned)
     cleaned = re.sub(r"\+#", "#", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
@@ -200,6 +201,61 @@ def _extract_weapon_dps(item: ParsedClipboardItem) -> float:
         for lo, hi in re.findall(r"(\d+)\s*-\s*(\d+)", raw):
             total_avg += (float(lo) + float(hi)) * 0.5
     return total_avg * aps
+
+
+def extract_item_equipment_values(item: ParsedClipboardItem) -> dict[str, float]:
+    """Extract all numeric equipment/item properties available for interactive Trade2 filtering."""
+    vals: dict[str, float] = {}
+
+    def _num(prop_key: str) -> float:
+        m = _NUM_RE.search(item.properties.get(prop_key, ""))
+        return float(m.group(0)) if m else 0.0
+
+    if item.item_level > 0:
+        vals["ilvl"] = float(item.item_level)
+    if item.quality > 0:
+        vals["quality"] = float(item.quality)
+    if item.sockets > 0:
+        vals["rune_sockets"] = float(item.sockets)
+
+    ar = _num("Armour")
+    if ar > 0:
+        vals["ar"] = ar
+    ev = _num("Evasion Rating")
+    if ev > 0:
+        vals["ev"] = ev
+    es = _num("Energy Shield")
+    if es > 0:
+        vals["es"] = es
+    block = _num("Block chance")
+    if block > 0:
+        vals["block"] = block
+    spirit = _num("Spirit")
+    if spirit > 0:
+        vals["spirit"] = spirit
+    crit = _num("Critical Hit Chance")
+    if crit > 0:
+        vals["crit"] = crit
+    aps = _num("Attacks per Second")
+    if aps > 0:
+        vals["aps"] = aps
+
+        def _range_avg(prop_key: str) -> float:
+            raw = item.properties.get(prop_key, "")
+            return sum((float(lo) + float(hi)) * 0.5 for lo, hi in re.findall(r"(\d+)\s*-\s*(\d+)", raw))
+
+        pdps = _range_avg("Physical Damage") * aps
+        edps = _range_avg("Elemental Damage") * aps
+        cdps = _range_avg("Chaos Damage") * aps
+        tot = pdps + edps + cdps
+        if tot > 0:
+            vals["dps"] = round(tot, 1)
+        if pdps > 0:
+            vals["pdps"] = round(pdps, 1)
+        if edps > 0:
+            vals["edps"] = round(edps, 1)
+
+    return vals
 
 
 def _is_extra_rune_sockets(item: ParsedClipboardItem) -> bool:
@@ -329,8 +385,10 @@ class PoE2TradeClient:
         self._stat_map: dict[str, str] = {}
         self._stat_by_group: dict[tuple[str, str], str] = {}
         self._all_ids_by_pattern: dict[str, dict[str, list[str]]] = {}
+        self._sig_to_pattern: dict[tuple[int, frozenset[str]], str] = {}
         self._skill_by_name: dict[str, str] = {}
         self._stats_loaded = False
+        self._stats_last_attempt_at = 0.0
         self._trade_leagues: list[str] = []
         self._leagues_loaded = False
         self._last_request_at = 0.0
@@ -338,9 +396,12 @@ class PoE2TradeClient:
         self._quote_cache: dict[str, tuple[float, TradeListingQuote]] = {}
 
     def _ensure_stats_loaded(self) -> None:
-        if self._stats_loaded:
+        if self._stats_loaded and self._stat_map:
             return
-        self._stats_loaded = True
+        now = time.monotonic()
+        if self._stats_last_attempt_at and (now - self._stats_last_attempt_at) < 5.0:
+            return
+        self._stats_last_attempt_at = now
         cache_path = self.cache_dir / "trade2_stats.json"
 
         data = None
@@ -366,9 +427,17 @@ class PoE2TradeClient:
             return
 
         self._ingest_stats_payload(data)
+        if self._stat_map:
+            self._stats_loaded = True
+
+    @staticmethod
+    def _pattern_signature(pat: str) -> tuple[int, frozenset[str]]:
+        hashes = pat.count("#")
+        words = frozenset(w for w in re.findall(r"[a-z]+", pat) if len(w) >= 2)
+        return (hashes, words)
 
     def _ingest_stats_payload(self, data: dict) -> None:
-        """Index /api/trade2/data/stats entries by (group, pattern), multi-group map, and skill name."""
+        """Index /api/trade2/data/stats entries by (group, pattern), multi-group map, signature, and skill name."""
         priority = {
             "skill": 0,
             "explicit": 1,
@@ -401,6 +470,9 @@ class PoE2TradeClient:
                 lst = by_grp.setdefault(entry_group, [])
                 if sid not in lst:
                     lst.append(sid)
+                sig = self._pattern_signature(pat)
+                if len(sig[1]) >= 2 and sig not in self._sig_to_pattern:
+                    self._sig_to_pattern[sig] = pat
                 if entry_group == "skill":
                     m_sk = re.match(r"^(?:grants\s+skill:\s*)?(?:level\s+#\s+)?(.+)$", pat)
                     if m_sk:
@@ -459,15 +531,33 @@ class PoE2TradeClient:
         return self._stat_map.get(pat)
 
     def _lookup_trade_ids(self, mod_text: str, mod_kind: str) -> list[str]:
-        """Return 1 or more Trade2 stat IDs for a mod, combining explicit/desecrated/fractured variants."""
+        """Return 1 or more Trade2 stat IDs for a mod, handling multi-group, negated, and signature fallbacks."""
         pat = _normalize_mod_pattern(mod_text)
         by_grp = self._all_ids_by_pattern.get(pat)
+
+        if by_grp is None:
+            # Try negated wording equivalents ("reduced" <-> "increased", "less" <-> "more")
+            for a, b in (("reduced", "increased"), ("increased", "reduced"), ("less", "more"), ("more", "less")):
+                if a in pat:
+                    alt = pat.replace(a, b, 1)
+                    if alt in self._all_ids_by_pattern:
+                        by_grp = self._all_ids_by_pattern[alt]
+                        break
+
+        if by_grp is None and pat.startswith("bonded: "):
+            alt = pat[len("bonded: ") :].strip()
+            by_grp = self._all_ids_by_pattern.get(alt)
+
+        if by_grp is None:
+            # Exact word-bag + placeholder count fallback (handles minor punctuation/order quirks)
+            sig = self._pattern_signature(pat)
+            alt_pat = self._sig_to_pattern.get(sig)
+            if alt_pat:
+                by_grp = self._all_ids_by_pattern.get(alt_pat)
 
         if by_grp:
             out: list[str] = []
             if mod_kind in _EXPLICIT_FAMILY_GROUPS:
-                # Combining explicit + desecrated + fractured + crafted lets a desecrated CDR roll
-                # match BOTH explicit and desecrated CDR boots on Trade2!
                 for g in _EXPLICIT_FAMILY_GROUPS:
                     for sid in by_grp.get(g, []):
                         if sid not in out:
@@ -476,7 +566,6 @@ class PoE2TradeClient:
                     return out
             if mod_kind in by_grp:
                 return list(by_grp[mod_kind])
-            # Fallback for mods like "Can roll Chronomancy modifiers" (listed as rune in Trade2)
             for g in ("implicit", "rune", "enchant", "explicit", "desecrated", "fractured"):
                 if g in by_grp:
                     return list(by_grp[g])
@@ -584,6 +673,7 @@ class PoE2TradeClient:
         min_ar: Optional[int] = None,
         min_ev: Optional[int] = None,
         corrupted_filter: Optional[str] = None,
+        equip_filters: Optional[dict[str, float]] = None,
     ) -> tuple[dict, list[str]]:
         """Build an exact Trade2 query from user-selected checkboxes in the interactive popup."""
         query: dict = {
@@ -611,28 +701,48 @@ class PoE2TradeClient:
             elif item.base_type:
                 query["type"] = item.base_type
 
-        if min_ilvl and min_ilvl > 0:
-            query["filters"].setdefault("type_filters", {"filters": {}})["filters"]["ilvl"] = {"min": int(min_ilvl)}
-            labels.append(f"i{int(min_ilvl)}+")
+        ef: dict[str, float] = dict(equip_filters or {})
+        if min_ilvl and min_ilvl > 0 and "ilvl" not in ef:
+            ef["ilvl"] = float(min_ilvl)
+        if min_sockets and min_sockets > 0 and "rune_sockets" not in ef:
+            ef["rune_sockets"] = float(min_sockets)
+        if min_es and min_es > 0 and "es" not in ef:
+            ef["es"] = float(min_es)
+        if min_dps and min_dps > 0 and "dps" not in ef:
+            ef["dps"] = float(min_dps)
+        if min_ar and min_ar > 0 and "ar" not in ef:
+            ef["ar"] = float(min_ar)
+        if min_ev and min_ev > 0 and "ev" not in ef:
+            ef["ev"] = float(min_ev)
 
-        if min_sockets and min_sockets > 0:
-            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["rune_sockets"] = {
-                "min": int(min_sockets)
-            }
-            labels.append(f"{int(min_sockets)}+ Sock")
+        if ef.get("ilvl", 0) > 0:
+            v = int(round(ef["ilvl"]))
+            query["filters"].setdefault("type_filters", {"filters": {}})["filters"]["ilvl"] = {"min": v}
+            labels.append(f"i{v}+")
+        if ef.get("quality", 0) > 0:
+            v = int(round(ef["quality"]))
+            query["filters"].setdefault("type_filters", {"filters": {}})["filters"]["quality"] = {"min": v}
+            labels.append(f"Q{v}%+")
 
-        if min_es and min_es > 0:
-            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["es"] = {"min": int(min_es)}
-            labels.append(f"{int(min_es)}+ ES")
-        if min_dps and min_dps > 0:
-            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["dps"] = {"min": int(min_dps)}
-            labels.append(f"{int(min_dps)}+ DPS")
-        if min_ar and min_ar > 0:
-            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["ar"] = {"min": int(min_ar)}
-            labels.append(f"{int(min_ar)}+ AR")
-        if min_ev and min_ev > 0:
-            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["ev"] = {"min": int(min_ev)}
-            labels.append(f"{int(min_ev)}+ EV")
+        equip_map = [
+            ("rune_sockets", "Sock", True),
+            ("ar", "AR", True),
+            ("ev", "EV", True),
+            ("es", "ES", True),
+            ("block", "Blk", True),
+            ("spirit", "Sp", True),
+            ("dps", "DPS", True),
+            ("pdps", "pDPS", True),
+            ("edps", "eDPS", True),
+            ("crit", "Crit", False),
+            ("aps", "APS", False),
+        ]
+        for key, short_lbl, is_int in equip_map:
+            raw_v = ef.get(key, 0.0)
+            if raw_v and raw_v > 0:
+                val = int(round(raw_v)) if is_int else round(float(raw_v), 2)
+                query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"][key] = {"min": val}
+                labels.append(f"{val}+ {short_lbl}")
 
         if corrupted_filter in {"true", "false"}:
             query["filters"].setdefault("misc_filters", {"filters": {}})["filters"]["corrupted"] = {
@@ -640,6 +750,8 @@ class PoE2TradeClient:
             }
             if corrupted_filter == "true":
                 labels.append("Corrupted")
+            elif corrupted_filter == "false":
+                labels.append("No corrupto")
 
         for opt in selected_stats:
             if not opt.checked or not opt.trade_ids:
@@ -1043,6 +1155,7 @@ class PoE2TradeClient:
         min_ar: Optional[int] = None,
         min_ev: Optional[int] = None,
         corrupted_filter: Optional[str] = None,
+        equip_filters: Optional[dict[str, float]] = None,
     ) -> TradeListingQuote:
         """Execute an exact live Trade2 search for the user's selected checkboxes in the interactive popup."""
         self._ensure_stats_loaded()
@@ -1061,6 +1174,7 @@ class PoE2TradeClient:
             min_ar=min_ar,
             min_ev=min_ev,
             corrupted_filter=corrupted_filter,
+            equip_filters=equip_filters,
         )
         cache_key = resolved_league + "::" + json.dumps(payload, sort_keys=True)
         cached = self._quote_cache.get(cache_key)
@@ -1218,5 +1332,12 @@ class PoE2TradeClient:
             ex_per_ch = rates.exalted_per_divine / max(1.0, rates.chaos_per_divine)
             return amount * ex_per_ch
         if currency in {"mirror", "mir"}:
-            return amount * max(1.0, rates.exalted_per_divine) * 1000.0
+            div_per_mir = rates.divine_per_mirror if rates.divine_per_mirror >= 50.0 else 1500.0
+            return amount * max(1.0, rates.exalted_per_divine) * div_per_mir
+        if currency in {"annul", "annulment"}:
+            return amount * max(5.0, rates.exalted_per_divine * 0.15)
+        if currency in {"vaal", "chance"}:
+            return amount * 3.0
+        if currency in {"alch", "alchemy", "regal"}:
+            return amount * 1.0
         return None

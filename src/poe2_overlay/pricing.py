@@ -237,13 +237,21 @@ class PricingClient:
     ) -> PriceCatalog:
         """Load price catalog from cache or fetch fresh from APIs."""
         cache_file = self.cache_dir / f"prices_{_slugify(league)}_{_slugify(source)}.json"
+        def _hydrate_mirror_rate(r: EconomyRates, ents: list[PriceEntry]) -> None:
+            for e in ents:
+                if e.name.strip().lower() == "mirror of kalandra" and e.divine_value >= 50.0:
+                    r.divine_per_mirror = float(e.divine_value)
+                    return
+
         if not force_refresh and cache_file.exists():
             try:
                 raw = json.loads(cache_file.read_text(encoding="utf-8"))
                 age_min = (time.time() - float(raw.get("fetched_at", 0))) / 60.0
                 if age_min < cache_ttl_minutes and raw.get("entries"):
-                    rates = EconomyRates(**raw["rates"])
+                    r_fields = set(EconomyRates.__dataclass_fields__.keys())
+                    rates = EconomyRates(**{k: v for k, v in raw["rates"].items() if k in r_fields})
                     entries = [PriceEntry(**e) for e in raw["entries"]]
+                    _hydrate_mirror_rate(rates, entries)
                     if progress_cb:
                         progress_cb(f"Precios cargados de caché ({len(entries)} ítems, {age_min:.0f}m)")
                     return PriceCatalog(league=league, rates=rates, entries=entries, icon_dir=self.icon_dir)
@@ -267,6 +275,8 @@ class PricingClient:
             except Exception as exc:
                 logger.warning("poe.ninja failed (%s), falling back to poe2scout", exc)
                 rates, entries = self._fetch_from_poe2scout(league, progress_cb)
+
+        _hydrate_mirror_rate(rates, entries)
 
         # Save disk cache
         try:

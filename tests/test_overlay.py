@@ -11,11 +11,11 @@ from PIL import Image, ImageDraw, ImageFont
 from poe2_overlay.alerts import find_divine_jackpots
 from poe2_overlay.clipboard_parser import parse_poe2_clipboard, price_clipboard_item
 from poe2_overlay.config import OverlayConfig
-from poe2_overlay.models import DetectedItem, EconomyRates, PriceEntry, format_price
+from poe2_overlay.models import DetectedItem, EconomyRates, PriceEntry, format_price, format_price_parts
 from poe2_overlay.pricing import PriceCatalog, parse_grid_dims_from_icon_url
 from poe2_overlay.session_tracker import SessionLootTracker
 from poe2_overlay.stack_reader import StackSizeReader
-from poe2_overlay.trade_api import PoE2TradeClient, _normalize_mod_pattern
+from poe2_overlay.trade_api import PoE2TradeClient, _normalize_mod_pattern, extract_item_equipment_values
 
 
 def _sample_catalog(tmp_path: Path) -> PriceCatalog:
@@ -94,6 +94,13 @@ def test_format_price_tiers() -> None:
     lbl4, tier4 = format_price(2.5, 0.007, "auto")
     assert lbl4 == "2.5 ex"
     assert tier4 == "low"
+
+
+def test_format_price_parts_currency_icons() -> None:
+    assert format_price_parts(350.0, 1.0, "auto", divine_per_mirror=2000.0) == ("1", "divine", "divine")
+    assert format_price_parts(10500.0, 30.0, "auto", divine_per_mirror=2000.0) == ("30", "divine", "divine")
+    assert format_price_parts(25.0, 0.07, "auto", divine_per_mirror=2000.0) == ("25", "exalted", "mid")
+    assert format_price_parts(700000.0, 2000.0, "auto", divine_per_mirror=2000.0) == ("1", "mirror", "mirror")
 
 
 def test_clipboard_currency_stack(tmp_path: Path) -> None:
@@ -505,6 +512,70 @@ Can roll Chronomancy modifiers (implicit)
     assert quote.listings[0].account_name == "xDfishk0#6368"
     assert "255 ES" in quote.listings[0].item_summary
     assert quote.median_exalted == pytest.approx(21.5 * cat.rates.exalted_per_divine)
+
+
+def test_all_equipment_attributes_and_local_stat_matching(tmp_path: Path) -> None:
+    assert _normalize_mod_pattern("#% increased Armour and Energy Shield (Local)") == "#% increased armour and energy shield"
+    raw_bow = """Item Class: Bows
+Rarity: Rare
+Doom Song
+Dualstring Bow
+--------
+Quality: +20% (augmented)
+Physical Damage: 120-260 (augmented)
+Elemental Damage: 40-80 (augmented)
+Critical Hit Chance: 8.50% (augmented)
+Attacks per Second: 1.50 (augmented)
+--------
+Sockets: S S S
+--------
+Item Level: 83
+--------
+120% increased Physical Damage
+"""
+    parsed = parse_poe2_clipboard(raw_bow)
+    assert parsed is not None
+    eq = extract_item_equipment_values(parsed)
+    assert eq["ilvl"] == 83.0
+    assert eq["quality"] == 20.0
+    assert eq["rune_sockets"] == 3.0
+    assert eq["crit"] == pytest.approx(8.5)
+    assert eq["aps"] == pytest.approx(1.5)
+    assert eq["pdps"] == pytest.approx(285.0)
+    assert eq["edps"] == pytest.approx(90.0)
+    assert eq["dps"] == pytest.approx(375.0)
+
+    client = PoE2TradeClient(data_dir=tmp_path)
+    client._stats_loaded = True
+    client._ingest_stats_payload(
+        {
+            "result": [
+                {
+                    "id": "explicit",
+                    "entries": [
+                        {"id": "explicit.stat_1509134228", "text": "#% increased Physical Damage (Local)"}
+                    ],
+                }
+            ]
+        }
+    )
+    opts = client.extract_interactive_stats(parsed)
+    assert opts[0].trade_ids == ["explicit.stat_1509134228"]
+
+    payload, _labels = client.build_custom_payload(
+        parsed,
+        opts,
+        equip_filters={"ilvl": 83, "quality": 20, "dps": 320, "crit": 8.0, "aps": 1.4, "rune_sockets": 3},
+        corrupted_filter="false",
+    )
+    f = payload["query"]["filters"]
+    assert f["type_filters"]["filters"]["ilvl"]["min"] == 83
+    assert f["type_filters"]["filters"]["quality"]["min"] == 20
+    assert f["equipment_filters"]["filters"]["dps"]["min"] == 320
+    assert f["equipment_filters"]["filters"]["crit"]["min"] == pytest.approx(8.0)
+    assert f["equipment_filters"]["filters"]["aps"]["min"] == pytest.approx(1.4)
+    assert f["equipment_filters"]["filters"]["rune_sockets"]["min"] == 3
+    assert f["misc_filters"]["filters"]["corrupted"]["option"] == "false"
 
 
 def test_session_tracker_and_divine_alerts(tmp_path: Path) -> None:
