@@ -1,0 +1,175 @@
+"""Persistent JSON configuration for PoE 2 Price Overlay v2."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .models import ScanZone
+
+
+def default_data_dir() -> Path:
+    """Return OS-appropriate application data directory."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        return base / "PoE2PriceOverlay"
+    return Path.home() / ".config" / "poe2-price-overlay"
+
+
+@dataclass
+class OverlayConfig:
+    league: str = "Conquerors of Wraeclast"
+    price_source: str = "poe.ninja"  # "poe.ninja" (with poe2scout fallback) | "poe2scout"
+    display_unit: str = "auto"  # "auto" | "exalted" | "divine"
+    scan_hotkey: str = "f7"  # Hold or toggle to scan grid zones
+    hover_hotkey: str = "f8"  # Hover over any item -> Ctrl+C + price badge
+    clear_hotkey: str = "escape"
+    hold_to_show: bool = False  # False = toggle on press; True = show while held
+    min_exalted_to_show: float = 1.0
+    match_threshold: float = 0.68
+    show_item_names: bool = True
+    show_zone_totals: bool = True
+    badge_opacity: float = 0.92
+    cache_ttl_minutes: int = 30
+    auto_refresh_minutes: int = 30
+    only_when_poe2_focused: bool = False
+    auto_detect_open_panels: bool = True
+    auto_scan_ritual_reroll: bool = True
+    read_stack_sizes: bool = True
+    live_trade_for_rares: bool = True
+    divine_alert_sound: bool = True
+    divine_alert_threshold: float = 1.0
+    highlight_best_pick: bool = True
+    zones: list[ScanZone] = field(default_factory=list)
+
+    @classmethod
+    def default_zones_for_resolution(cls, width: int = 1920, height: int = 1080) -> list[ScanZone]:
+        """Compute proportional default zones for PoE 2 16:9 UI layouts.
+
+        Includes Ritual Favours (12x10), Inventory (12x5), Stash (12x12), and Stash Quad (24x24).
+        Stash presets default to disabled until enabled/calibrated by the user.
+        """
+        ritual = ScanZone(
+            name="Ritual Favours",
+            x=int(round(width * 0.1590)),
+            y=int(round(height * 0.2456)),
+            width=int(round(width * 0.3290)),
+            height=int(round(height * 0.4893)),
+            cols=12,
+            rows=10,
+            enabled=True,
+            zone_type="ritual",
+        )
+        inventory = ScanZone(
+            name="Inventory",
+            x=int(round(width * 0.6620)),
+            y=int(round(height * 0.5463)),
+            width=int(round(width * 0.3290)),
+            height=int(round(height * 0.2438)),
+            cols=12,
+            rows=5,
+            enabled=True,
+            zone_type="inventory",
+        )
+        stash = ScanZone(
+            name="Stash (12×12)",
+            x=int(round(width * 0.0095)),
+            y=int(round(height * 0.1450)),
+            width=int(round(width * 0.3290)),
+            height=int(round(height * 0.5850)),
+            cols=12,
+            rows=12,
+            enabled=False,
+            zone_type="stash",
+        )
+        stash_quad = ScanZone(
+            name="Stash Quad (24×24)",
+            x=int(round(width * 0.0095)),
+            y=int(round(height * 0.1450)),
+            width=int(round(width * 0.3290)),
+            height=int(round(height * 0.5850)),
+            cols=24,
+            rows=24,
+            enabled=False,
+            zone_type="stash_quad",
+        )
+        return [ritual, inventory, stash, stash_quad]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "league": self.league,
+            "price_source": self.price_source,
+            "display_unit": self.display_unit,
+            "scan_hotkey": self.scan_hotkey,
+            "hover_hotkey": self.hover_hotkey,
+            "clear_hotkey": self.clear_hotkey,
+            "hold_to_show": self.hold_to_show,
+            "min_exalted_to_show": self.min_exalted_to_show,
+            "match_threshold": self.match_threshold,
+            "show_item_names": self.show_item_names,
+            "show_zone_totals": self.show_zone_totals,
+            "badge_opacity": self.badge_opacity,
+            "cache_ttl_minutes": self.cache_ttl_minutes,
+            "auto_refresh_minutes": self.auto_refresh_minutes,
+            "only_when_poe2_focused": self.only_when_poe2_focused,
+            "auto_detect_open_panels": self.auto_detect_open_panels,
+            "auto_scan_ritual_reroll": self.auto_scan_ritual_reroll,
+            "read_stack_sizes": self.read_stack_sizes,
+            "live_trade_for_rares": self.live_trade_for_rares,
+            "divine_alert_sound": self.divine_alert_sound,
+            "divine_alert_threshold": self.divine_alert_threshold,
+            "highlight_best_pick": self.highlight_best_pick,
+            "zones": [z.to_dict() for z in self.zones],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "OverlayConfig":
+        zones = [ScanZone.from_dict(z) for z in data.get("zones", [])]
+        return cls(
+            league=str(data.get("league", cls.league)),
+            price_source=str(data.get("price_source", cls.price_source)),
+            display_unit=str(data.get("display_unit", cls.display_unit)),
+            scan_hotkey=str(data.get("scan_hotkey", cls.scan_hotkey)),
+            hover_hotkey=str(data.get("hover_hotkey", cls.hover_hotkey)),
+            clear_hotkey=str(data.get("clear_hotkey", cls.clear_hotkey)),
+            hold_to_show=bool(data.get("hold_to_show", cls.hold_to_show)),
+            min_exalted_to_show=float(data.get("min_exalted_to_show", cls.min_exalted_to_show)),
+            match_threshold=float(data.get("match_threshold", cls.match_threshold)),
+            show_item_names=bool(data.get("show_item_names", cls.show_item_names)),
+            show_zone_totals=bool(data.get("show_zone_totals", cls.show_zone_totals)),
+            badge_opacity=float(data.get("badge_opacity", cls.badge_opacity)),
+            cache_ttl_minutes=int(data.get("cache_ttl_minutes", cls.cache_ttl_minutes)),
+            auto_refresh_minutes=int(data.get("auto_refresh_minutes", cls.auto_refresh_minutes)),
+            only_when_poe2_focused=bool(data.get("only_when_poe2_focused", cls.only_when_poe2_focused)),
+            auto_detect_open_panels=bool(data.get("auto_detect_open_panels", cls.auto_detect_open_panels)),
+            auto_scan_ritual_reroll=bool(data.get("auto_scan_ritual_reroll", cls.auto_scan_ritual_reroll)),
+            read_stack_sizes=bool(data.get("read_stack_sizes", cls.read_stack_sizes)),
+            live_trade_for_rares=bool(data.get("live_trade_for_rares", cls.live_trade_for_rares)),
+            divine_alert_sound=bool(data.get("divine_alert_sound", cls.divine_alert_sound)),
+            divine_alert_threshold=float(data.get("divine_alert_threshold", cls.divine_alert_threshold)),
+            highlight_best_pick=bool(data.get("highlight_best_pick", cls.highlight_best_pick)),
+            zones=zones,
+        )
+
+    @classmethod
+    def load(cls, path: Path | None = None, screen_w: int = 1920, screen_h: int = 1080) -> "OverlayConfig":
+        cfg_path = path or (default_data_dir() / "config.json")
+        if cfg_path.exists():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg = cls.from_dict(data)
+                if not cfg.zones:
+                    cfg.zones = cls.default_zones_for_resolution(screen_w, screen_h)
+                return cfg
+            except Exception:
+                pass
+        return cls(zones=cls.default_zones_for_resolution(screen_w, screen_h))
+
+    def save(self, path: Path | None = None) -> Path:
+        cfg_path = path or (default_data_dir() / "config.json")
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        return cfg_path

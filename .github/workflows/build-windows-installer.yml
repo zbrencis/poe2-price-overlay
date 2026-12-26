@@ -1,0 +1,92 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy opencv-python-headless Pillow requests pytest
+
+      - name: Run pytest suite
+        env:
+          PYTHONPATH: src
+        run: pytest -v
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Windows runtime & build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build PoE2PriceOverlay.exe with PyInstaller
+        run: |
+          pyinstaller --noconfirm --clean poe2_overlay.spec
+          Test-Path dist\PoE2PriceOverlay\PoE2PriceOverlay.exe
+
+      - name: Create Portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\PoE2PriceOverlay\* -DestinationPath dist\PoE2PriceOverlay-Portable-v2.0.0.zip -Force
+
+      - name: Compile Windows Installer (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          & $iscc installer\poe2_overlay.iss
+          Get-ChildItem dist\installer
+
+      - name: Upload Windows Installer & Portable ZIP Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PoE2PriceOverlay-Windows-v2.0.0
+          path: |
+            dist/installer/PoE2PriceOverlay-Setup-*.exe
+            dist/PoE2PriceOverlay-Portable-*.zip
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/installer/PoE2PriceOverlay-Setup-*.exe
+            dist/PoE2PriceOverlay-Portable-*.zip
