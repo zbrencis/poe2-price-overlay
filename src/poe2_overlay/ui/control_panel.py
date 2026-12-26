@@ -747,7 +747,8 @@ class ControlPanelWindow(QMainWindow):
             return
 
         try:
-            screen_bgr, ox, oy = capture_screen_bgr()
+            with self.overlay.excluded_from_capture():
+                screen_bgr, ox, oy = capture_screen_bgr()
         except Exception:
             return
 
@@ -807,13 +808,9 @@ class ControlPanelWindow(QMainWindow):
             self.overlay.show_toast("Cargando base de precios, espera un momento...")
             return
 
-        # On non-Windows (where WDA_EXCLUDEFROMCAPTURE isn't available), hide briefly while capturing
-        if sys.platform != "win32" and self.overlay.isVisible():
-            self.overlay.hide()
-            QApplication.processEvents()
-
         try:
-            screen_bgr, ox, oy = capture_screen_bgr()
+            with self.overlay.excluded_from_capture():
+                screen_bgr, ox, oy = capture_screen_bgr()
         except Exception as exc:
             self.status_label.setText(f"Error capturando pantalla: {exc}")
             return

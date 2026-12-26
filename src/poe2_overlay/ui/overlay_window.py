@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 import sys
-from typing import Optional
+import time
+from typing import Iterator, Optional
 
 from PyQt6.QtCore import QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
@@ -31,7 +33,7 @@ RARITY_COLORS: dict[str, str] = {
 
 
 def _apply_windows_click_through(hwnd: int) -> None:
-    """Make window click-through, non-activating, and excluded from screen capture on Windows."""
+    """Make window click-through and non-activating on Windows (visible in user screenshots)."""
     if sys.platform != "win32" or not hwnd:
         return
     try:
@@ -40,13 +42,33 @@ def _apply_windows_click_through(hwnd: int) -> None:
         WS_EX_TRANSPARENT = 0x00000020
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_NOACTIVATE = 0x08000000
-        WDA_EXCLUDEFROMCAPTURE = 0x00000011
+        WDA_NONE = 0x00000000
         user32 = ctypes.windll.user32
         ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         new_style = ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
-        # Keep overlay visible to the player's eyes while invisible to mss screen captures
-        user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        # Keep overlay visible in user screenshots / OBS / Discord by default
+        user32.SetWindowDisplayAffinity(hwnd, WDA_NONE)
+    except Exception:
+        pass
+
+
+def _set_windows_exclude_from_capture(hwnd: int, exclude: bool) -> None:
+    """Temporarily toggle WDA_EXCLUDEFROMCAPTURE only during our own internal mss capture."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        WDA_NONE = 0x00000000
+        WDA_EXCLUDEFROMCAPTURE = 0x00000011
+        ctypes.windll.user32.SetWindowDisplayAffinity(
+            hwnd,
+            WDA_EXCLUDEFROMCAPTURE if exclude else WDA_NONE,
+        )
+        if exclude:
+            try:
+                ctypes.windll.dwmapi.DwmFlush()
+            except Exception:
+                time.sleep(0.016)
     except Exception:
         pass
 
@@ -118,6 +140,27 @@ class PriceOverlayWindow(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         _apply_windows_click_through(int(self.winId()))
+
+    @contextmanager
+    def excluded_from_capture(self) -> Iterator[None]:
+        """Hide overlay from mss ONLY during the ~15ms internal scan capture, then keep it visible for user screenshots."""
+        if not self.isVisible():
+            yield
+            return
+        if sys.platform == "win32":
+            hwnd = int(self.winId())
+            _set_windows_exclude_from_capture(hwnd, True)
+            try:
+                yield
+            finally:
+                _set_windows_exclude_from_capture(hwnd, False)
+        else:
+            self.hide()
+            QApplication.processEvents()
+            try:
+                yield
+            finally:
+                self.show()
 
     def update_settings(
         self,
