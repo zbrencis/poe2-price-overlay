@@ -347,6 +347,166 @@ The secret was lost with its maker.
     assert any("base" in n.lower() for n in res_offline.notes)
 
 
+def test_foe_tread_boots_interactive_desecrated_cdr_trade2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cat = _sample_catalog(tmp_path)
+    raw = """Item Class: Boots
+Rarity: Rare
+Foe Tread
+Sekhema Sandals
+--------
+Quality: +20% (augmented)
+Energy Shield: 169 (augmented)
+--------
+Requirements:
+Level: 80
+Int: 108
+--------
+Item Level: 84
+--------
+Can roll Chronomancy modifiers (implicit)
+--------
++22 to Intelligence (rune)
+16% increased Energy Shield Recharge Rate (rune)
+--------
+35% increased Movement Speed
++58 to maximum Energy Shield
++108 to maximum Mana
+26% increased Cooldown Recovery Rate (desecrated)
+"""
+    parsed = parse_poe2_clipboard(raw)
+    assert parsed is not None
+    assert parsed.rarity == "Rare"
+    assert parsed.name == "Foe Tread"
+    assert parsed.base_type == "Sekhema Sandals"
+    assert parsed.properties.get("Energy Shield") == "169"
+    assert parsed.desecrated_mods == ["26% increased Cooldown Recovery Rate (desecrated)"]
+
+    client = PoE2TradeClient(data_dir=tmp_path)
+    client._stats_loaded = True
+    client._leagues_loaded = True
+    client._ingest_stats_payload(
+        {
+            "result": [
+                {
+                    "id": "explicit",
+                    "entries": [
+                        {"id": "explicit.stat_2250533757", "text": "#% increased Movement Speed"},
+                        {"id": "explicit.stat_2375316951", "text": "#% increased Cooldown Recovery Rate"},
+                        {"id": "explicit.stat_3489782002", "text": "# to maximum Energy Shield"},
+                        {"id": "explicit.stat_1050105434", "text": "# to maximum Mana"},
+                        {"id": "explicit.stat_328541901", "text": "# to Intelligence"},
+                    ],
+                },
+                {
+                    "id": "desecrated",
+                    "entries": [
+                        {"id": "desecrated.stat_2375316951", "text": "#% increased Cooldown Recovery Rate"},
+                    ],
+                },
+                {
+                    "id": "fractured",
+                    "entries": [
+                        {"id": "fractured.stat_2375316951", "text": "#% increased Cooldown Recovery Rate"},
+                    ],
+                },
+                {
+                    "id": "rune",
+                    "entries": [
+                        {"id": "rune.stat_3132681620", "text": "Can roll Chronomancy modifiers"},
+                    ],
+                },
+            ]
+        }
+    )
+
+    opts = client.extract_interactive_stats(parsed)
+    checked_mods = [o.mod_text for o in opts if o.checked]
+    # Top 2 defaults MUST include Movement Speed + Cooldown Recovery Rate (not generic ES/Mana!)
+    assert any("Movement Speed" in m for m in checked_mods)
+    assert any("Cooldown Recovery Rate" in m for m in checked_mods)
+    assert len(checked_mods) == 2
+
+    cdr_opt = next(o for o in opts if "Cooldown Recovery Rate" in o.mod_text)
+    assert cdr_opt.mod_kind == "desecrated"
+    assert set(cdr_opt.trade_ids) == {
+        "explicit.stat_2375316951",
+        "desecrated.stat_2375316951",
+        "fractured.stat_2375316951",
+    }
+
+    # Build payload with default top 2 checked and verify COUNT>=1 multi-ID group for CDR
+    payload, _labels = client.build_custom_payload(parsed, opts)
+    q = payload["query"]
+    assert q["filters"]["type_filters"]["filters"]["category"]["option"] == "armour.boots"
+    count_groups = [g for g in q["stats"] if g.get("type") == "count"]
+    assert len(count_groups) == 1
+    assert count_groups[0]["value"] == {"min": 1}
+    assert {f["id"] for f in count_groups[0]["filters"]} == {
+        "explicit.stat_2375316951",
+        "desecrated.stat_2375316951",
+        "fractured.stat_2375316951",
+    }
+
+    # Verify live custom search returns rich TradeListingEntry rows (18d, 25d)
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> dict:
+            return self._body
+
+    monkeypatch.setattr(
+        client.session,
+        "post",
+        lambda *a, **kw: _FakeResp(200, {"id": "q_boots", "result": ["r1", "r2"], "total": 50}),
+    )
+    monkeypatch.setattr(
+        client.session,
+        "get",
+        lambda *a, **kw: _FakeResp(
+            200,
+            {
+                "result": [
+                    {
+                        "listing": {
+                            "indexed": "2026-12-25T10:00:00Z",
+                            "account": {"name": "xDfishk0#6368"},
+                            "price": {"amount": 18, "currency": "divine"},
+                        },
+                        "item": {
+                            "ilvl": 84,
+                            "properties": [{"name": "Energy Shield", "values": [["255", 1]]}],
+                        },
+                    },
+                    {
+                        "listing": {
+                            "indexed": "2026-12-25T09:00:00Z",
+                            "account": {"name": "Newerhod#2053"},
+                            "price": {"amount": 25, "currency": "divine"},
+                        },
+                        "item": {
+                            "ilvl": 82,
+                            "properties": [{"name": "Energy Shield", "values": [["199", 1]]}],
+                        },
+                    },
+                ]
+            },
+        ),
+    )
+
+    quote = client.search_custom_filters(parsed, opts, cat.league, cat.rates)
+    assert quote.total_matches == 50
+    assert len(quote.listings) == 2
+    assert quote.listings[0].price_label == "18d"
+    assert quote.listings[0].account_name == "xDfishk0#6368"
+    assert "255 ES" in quote.listings[0].item_summary
+    assert quote.median_exalted == pytest.approx(21.5 * cat.rates.exalted_per_divine)
+
+
 def test_session_tracker_and_divine_alerts(tmp_path: Path) -> None:
     tracker = SessionLootTracker(data_dir=tmp_path)
     entry = PriceEntry(

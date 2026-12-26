@@ -1,8 +1,9 @@
-"""Live official Path of Exile 2 Trade API client for Unique & Rare hover price checks."""
+"""Live official Path of Exile 2 Trade API client for Unique & Rare interactive and automatic price checks."""
 
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import json
 import logging
 import re
@@ -15,7 +16,13 @@ from typing import Optional
 import requests
 
 from .config import default_data_dir
-from .models import EconomyRates, ParsedClipboardItem, TradeListingQuote
+from .models import (
+    EconomyRates,
+    InteractiveStatOption,
+    ParsedClipboardItem,
+    TradeListingEntry,
+    TradeListingQuote,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,22 +104,29 @@ _TWO_SOCKET_NATURAL_CLASSES = {
     "two hand axes",
 }
 
-# Valuable Rare mod priority weights (higher = prioritized into Trade2 stat filters)
+# Valuable Rare mod priority weights (higher = prioritized into default checked Trade2 filters)
 _RARE_MOD_PRIORITY: list[tuple[re.Pattern[str], float]] = [
     (re.compile(r"to level of all .*skills", re.I), 10.0),
+    (re.compile(r"increased cooldown recovery rate", re.I), 9.7),
     (re.compile(r"increased movement speed", re.I), 9.5),
-    (re.compile(r"to spirit\b", re.I), 9.0),
+    (re.compile(r"to spirit\b", re.I), 9.2),
+    (re.compile(r"can roll .* modifiers", re.I), 9.0),
+    (re.compile(r"gain \d+% of .*damage as extra", re.I), 8.9),
     (re.compile(r"increased rarity of items found", re.I), 8.5),
     (re.compile(r"to maximum life", re.I), 8.0),
-    (re.compile(r"to maximum energy shield|increased energy shield", re.I), 7.8),
+    (re.compile(r"to maximum energy shield|increased energy shield\b", re.I), 7.8),
     (re.compile(r"to chaos resistance", re.I), 7.6),
     (re.compile(r"to all elemental resistances", re.I), 7.5),
+    (re.compile(r"increased energy shield recharge rate", re.I), 7.2),
+    (re.compile(r"increased mana regeneration rate", re.I), 7.0),
     (re.compile(r"to (?:fire|cold|lightning) resistance", re.I), 6.8),
     (re.compile(r"increased critical (?:damage bonus|hit chance)", re.I), 6.5),
     (re.compile(r"increased (?:cast|attack) speed", re.I), 6.4),
     (re.compile(r"increased (?:spell|elemental|physical) damage|adds .* damage", re.I), 6.0),
     (re.compile(r"to (?:all attributes|strength|dexterity|intelligence)", re.I), 5.5),
 ]
+
+_EXPLICIT_FAMILY_GROUPS = ("explicit", "desecrated", "fractured", "crafted")
 
 
 def _normalize_mod_pattern(text: str) -> str:
@@ -130,12 +144,20 @@ def _normalize_mod_pattern(text: str) -> str:
     return cleaned
 
 
+def _clean_mod_display(text: str) -> str:
+    return re.sub(
+        r"\s*\((?:implicit|implícito|implicito|enchant|encantamiento|rune|runa|fractured|fracturado|desecrated|profanado|crafted|scourge)\)\s*$",
+        "",
+        text.strip(),
+        flags=re.I,
+    )
+
+
 def _extract_mod_numeric_value(text: str) -> Optional[float]:
     cleaned = re.sub(r"\s*\(max\s+level\s+\d+\)\s*", "", text, flags=re.I)
     nums = [float(x) for x in _NUM_RE.findall(cleaned)]
     if not nums:
         return None
-    # For range mods like "Adds 12 to 24 Fire Damage", use the average
     if len(nums) >= 2 and " to " in cleaned.lower():
         return sum(nums[:2]) / 2.0
     return abs(nums[0])
@@ -143,7 +165,7 @@ def _extract_mod_numeric_value(text: str) -> Optional[float]:
 
 def _short_mod_label(mod: str, max_len: int = 24) -> str:
     """Compact human-readable tag for a mod filter shown on the overlay card."""
-    cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", mod.strip())
+    cleaned = _clean_mod_display(mod)
     replacements = [
         ("to Chaos Resistance", "Chaos Res"),
         ("to Fire Resistance", "Fire Res"),
@@ -153,9 +175,12 @@ def _short_mod_label(mod: str, max_len: int = 24) -> str:
         ("to maximum Life", "Life"),
         ("to maximum Energy Shield", "ES"),
         ("increased Movement Speed", "Move Spd"),
+        ("increased Cooldown Recovery Rate", "CDR"),
+        ("increased Energy Shield Recharge Rate", "ES Rech"),
         ("increased Rarity of Items found", "Rarity"),
         ("to Level of all ", "+Lv "),
         ("of Fire Damage Converted to Cold Damage", "Fire→Cold"),
+        ("Can roll Chronomancy modifiers", "Chronomancy"),
     ]
     for old, new in replacements:
         cleaned = re.sub(re.escape(old), new, cleaned, flags=re.I)
@@ -187,8 +212,104 @@ def _is_extra_rune_sockets(item: ParsedClipboardItem) -> bool:
     return item.sockets >= 2
 
 
+def _mod_priority(mod: str, mod_kind: str) -> float:
+    if mod_kind == "skill":
+        return 11.0
+    weight = 2.0 if mod_kind in {"desecrated", "fractured"} else 1.0
+    for rx, w in _RARE_MOD_PRIORITY:
+        if rx.search(mod):
+            weight = max(weight, w)
+    if mod_kind == "desecrated":
+        weight += 0.35
+    return weight
+
+
+def _format_indexed_ago(iso_str: str) -> str:
+    """Convert ISO8601 timestamp like '2026-12-25T10:12:00Z' into compact '11h' / '2d' / '5m'."""
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        delta = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds())
+        if delta < 60:
+            return f"{int(delta)}s"
+        if delta < 3600:
+            return f"{int(delta // 60)}m"
+        if delta < 86400:
+            return f"{int(delta // 3600)}h"
+        return f"{int(delta // 86400)}d"
+    except Exception:
+        return ""
+
+
+def _summarize_listed_item(item_obj: dict) -> str:
+    """Build a short human-readable summary of a listed item (e.g. 'ilvl 84 · 255 ES' or 'Corrupted')."""
+    if not isinstance(item_obj, dict):
+        return ""
+    parts: list[str] = []
+    ilvl = item_obj.get("ilvl")
+    if ilvl:
+        parts.append(f"i{ilvl}")
+    for prop in item_obj.get("properties") or []:
+        if not isinstance(prop, dict):
+            continue
+        pname = str(prop.get("name", "")).lower()
+        vals = prop.get("values") or []
+        if not vals or not isinstance(vals[0], list) or not vals[0]:
+            continue
+        v0 = str(vals[0][0])
+        if "energy shield" in pname:
+            parts.append(f"{v0} ES")
+        elif pname == "armour":
+            parts.append(f"{v0} AR")
+        elif "evasion" in pname:
+            parts.append(f"{v0} EV")
+        elif "spirit" in pname:
+            parts.append(f"{v0} Sp")
+    for sk in item_obj.get("grantedSkills") or []:
+        if isinstance(sk, dict):
+            vals = sk.get("values") or []
+            if vals and isinstance(vals[0], list) and vals[0]:
+                parts.append(str(vals[0][0]))
+                break
+    if item_obj.get("corrupted"):
+        parts.append("Corr")
+    return " · ".join(parts[:3])
+
+
+def _append_stat_filter(
+    query_stats: list[dict],
+    trade_ids: list[str],
+    min_value: Optional[float] = None,
+) -> None:
+    """Append a single stat ID to the main AND group, or multiple equivalent IDs as a COUNT>=1 group."""
+    if not trade_ids:
+        return
+    val_obj = {"min": min_value} if (min_value is not None and min_value > 0) else None
+    if len(trade_ids) == 1:
+        f: dict = {"id": trade_ids[0], "disabled": False}
+        if val_obj is not None:
+            f["value"] = val_obj
+        query_stats[0]["filters"].append(f)
+    else:
+        sub_filters = []
+        for sid in trade_ids:
+            sf: dict = {"id": sid, "disabled": False}
+            if val_obj is not None:
+                sf["value"] = dict(val_obj)
+            sub_filters.append(sf)
+        query_stats.append(
+            {
+                "type": "count",
+                "value": {"min": 1},
+                "disabled": False,
+                "filters": sub_filters,
+            }
+        )
+
+
 class PoE2TradeClient:
-    """Queries official pathofexile.com/api/trade2 for live Unique/Rare pricing and pre-filtered URLs."""
+    """Queries official pathofexile.com/api/trade2 for live Unique/Rare pricing and interactive filtering."""
 
     def __init__(self, data_dir: Path | None = None, timeout: float = 5.5) -> None:
         self.data_dir = data_dir or default_data_dir()
@@ -207,13 +328,14 @@ class PoE2TradeClient:
         )
         self._stat_map: dict[str, str] = {}
         self._stat_by_group: dict[tuple[str, str], str] = {}
+        self._all_ids_by_pattern: dict[str, dict[str, list[str]]] = {}
         self._skill_by_name: dict[str, str] = {}
         self._stats_loaded = False
         self._trade_leagues: list[str] = []
         self._leagues_loaded = False
         self._last_request_at = 0.0
         self._rate_limited_until = 0.0
-        self._quote_cache: dict[tuple[str, str], tuple[float, TradeListingQuote]] = {}
+        self._quote_cache: dict[str, tuple[float, TradeListingQuote]] = {}
 
     def _ensure_stats_loaded(self) -> None:
         if self._stats_loaded:
@@ -246,16 +368,17 @@ class PoE2TradeClient:
         self._ingest_stats_payload(data)
 
     def _ingest_stats_payload(self, data: dict) -> None:
-        """Index /api/trade2/data/stats entries by (group, pattern), flat pattern, and skill name."""
+        """Index /api/trade2/data/stats entries by (group, pattern), multi-group map, and skill name."""
         priority = {
             "skill": 0,
             "explicit": 1,
-            "implicit": 2,
+            "desecrated": 2,
             "fractured": 3,
-            "desecrated": 4,
+            "implicit": 4,
             "enchant": 5,
             "rune": 6,
-            "pseudo": 7,
+            "crafted": 7,
+            "pseudo": 8,
         }
         groups = sorted(
             data.get("result", []),
@@ -274,6 +397,10 @@ class PoE2TradeClient:
                     self._stat_by_group[(entry_group, pat)] = sid
                 if pat not in self._stat_map:
                     self._stat_map[pat] = sid
+                by_grp = self._all_ids_by_pattern.setdefault(pat, {})
+                lst = by_grp.setdefault(entry_group, [])
+                if sid not in lst:
+                    lst.append(sid)
                 if entry_group == "skill":
                     m_sk = re.match(r"^(?:grants\s+skill:\s*)?(?:level\s+#\s+)?(.+)$", pat)
                     if m_sk:
@@ -319,7 +446,6 @@ class PoE2TradeClient:
         for lid in self._trade_leagues:
             if lid.lower() == low:
                 return lid
-        # Partial match (e.g. if league name shortened)
         for lid in self._trade_leagues:
             if low in lid.lower() or lid.lower() in low:
                 return lid
@@ -331,6 +457,35 @@ class PoE2TradeClient:
         if sid:
             return sid
         return self._stat_map.get(pat)
+
+    def _lookup_trade_ids(self, mod_text: str, mod_kind: str) -> list[str]:
+        """Return 1 or more Trade2 stat IDs for a mod, combining explicit/desecrated/fractured variants."""
+        pat = _normalize_mod_pattern(mod_text)
+        by_grp = self._all_ids_by_pattern.get(pat)
+
+        if by_grp:
+            out: list[str] = []
+            if mod_kind in _EXPLICIT_FAMILY_GROUPS:
+                # Combining explicit + desecrated + fractured + crafted lets a desecrated CDR roll
+                # match BOTH explicit and desecrated CDR boots on Trade2!
+                for g in _EXPLICIT_FAMILY_GROUPS:
+                    for sid in by_grp.get(g, []):
+                        if sid not in out:
+                            out.append(sid)
+                if out:
+                    return out
+            if mod_kind in by_grp:
+                return list(by_grp[mod_kind])
+            # Fallback for mods like "Can roll Chronomancy modifiers" (listed as rune in Trade2)
+            for g in ("implicit", "rune", "enchant", "explicit", "desecrated", "fractured"):
+                if g in by_grp:
+                    return list(by_grp[g])
+            for lst in by_grp.values():
+                if lst:
+                    return list(lst)
+
+        sid = self._lookup_stat_id(mod_text, preferred_group=mod_kind)
+        return [sid] if sid else []
 
     def _lookup_skill_stat_id(self, skill_name: str) -> Optional[str]:
         low = re.sub(r"\s+", " ", skill_name).strip().lower()
@@ -346,17 +501,164 @@ class PoE2TradeClient:
                 return sid
         return None
 
+    def extract_interactive_stats(self, item: ParsedClipboardItem) -> list[InteractiveStatOption]:
+        """Extract every mod on the item as a selectable InteractiveStatOption with smart defaults."""
+        self._ensure_stats_loaded()
+        options: list[InteractiveStatOption] = []
+
+        # 1. Granted skills
+        for sk_name, sk_lvl in item.granted_skills:
+            sid = self._lookup_skill_stat_id(sk_name)
+            txt = f"Grants Skill: Level {sk_lvl} {sk_name}" if sk_lvl > 0 else f"Grants Skill: {sk_name}"
+            options.append(
+                InteractiveStatOption(
+                    mod_text=txt,
+                    mod_kind="skill",
+                    trade_ids=[sid] if sid else [],
+                    rolled_value=float(sk_lvl) if sk_lvl > 0 else None,
+                    min_value=float(sk_lvl) if sk_lvl > 0 else None,
+                    checked=bool(sid),
+                    priority=11.0,
+                )
+            )
+
+        # 2. All other mods in natural item order
+        ordered_mods: list[tuple[str, str]] = (
+            [(m, "implicit") for m in item.implicit_mods]
+            + [(m, "enchant") for m in item.enchant_mods]
+            + [(m, "rune") for m in item.rune_mods]
+            + [(m, "fractured") for m in item.fractured_mods]
+            + [(m, "desecrated") for m in item.desecrated_mods]
+            + [(m, "explicit") for m in item.explicit_mods]
+        )
+
+        for raw_mod, kind in ordered_mods:
+            clean_txt = _clean_mod_display(raw_mod)
+            if not clean_txt:
+                continue
+            trade_ids = self._lookup_trade_ids(raw_mod, kind)
+            val = _extract_mod_numeric_value(raw_mod)
+            default_min: Optional[float] = None
+            if val is not None and val >= 1.0:
+                default_min = float(int(val)) if val <= 4 else float(max(1, int(round(val * 0.85))))
+            prio = _mod_priority(clean_txt, kind)
+            options.append(
+                InteractiveStatOption(
+                    mod_text=clean_txt,
+                    mod_kind=kind,
+                    trade_ids=trade_ids,
+                    rolled_value=val,
+                    min_value=default_min,
+                    checked=False,
+                    priority=prio,
+                )
+            )
+
+        # Smart default pre-checked selection:
+        if item.rarity == "Unique":
+            # Granted skills already checked; also check corrupted implicits if mapped
+            if item.corrupted:
+                for opt in options:
+                    if opt.mod_kind == "implicit" and opt.trade_ids:
+                        opt.checked = True
+        else:
+            # For Rares/Magic: pre-check ONLY the top 2 highest-priority mapped stats
+            # (e.g. 35% Movement Speed + 26% Cooldown Recovery Rate on Foe Tread!)
+            mapped = [opt for opt in options if opt.trade_ids and opt.mod_kind != "skill"]
+            mapped.sort(key=lambda o: o.priority, reverse=True)
+            for opt in mapped[:2]:
+                opt.checked = True
+
+        return options
+
+    def build_custom_payload(
+        self,
+        item: ParsedClipboardItem,
+        selected_stats: list[InteractiveStatOption],
+        status_option: str = "securable",
+        use_base_type: bool = False,
+        min_ilvl: Optional[int] = None,
+        min_sockets: Optional[int] = None,
+        min_es: Optional[int] = None,
+        min_dps: Optional[int] = None,
+        min_ar: Optional[int] = None,
+        min_ev: Optional[int] = None,
+        corrupted_filter: Optional[str] = None,
+    ) -> tuple[dict, list[str]]:
+        """Build an exact Trade2 query from user-selected checkboxes in the interactive popup."""
+        query: dict = {
+            "status": {"option": status_option},
+            "stats": [{"type": "and", "filters": []}],
+            "filters": {
+                "trade_filters": {"filters": {"collapse": {"option": "true"}}},
+            },
+        }
+        labels: list[str] = []
+
+        if item.rarity == "Unique" and item.name:
+            query["name"] = item.name
+            if item.base_type and item.base_type != item.name:
+                query["type"] = item.base_type
+        else:
+            cat_id = _ITEM_CLASS_TO_CATEGORY.get(item.item_class.strip().lower(), "")
+            if use_base_type and item.base_type:
+                query["type"] = item.base_type
+                labels.append(item.base_type)
+            elif cat_id:
+                query["filters"].setdefault("type_filters", {"filters": {}})["filters"]["category"] = {
+                    "option": cat_id
+                }
+            elif item.base_type:
+                query["type"] = item.base_type
+
+        if min_ilvl and min_ilvl > 0:
+            query["filters"].setdefault("type_filters", {"filters": {}})["filters"]["ilvl"] = {"min": int(min_ilvl)}
+            labels.append(f"i{int(min_ilvl)}+")
+
+        if min_sockets and min_sockets > 0:
+            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["rune_sockets"] = {
+                "min": int(min_sockets)
+            }
+            labels.append(f"{int(min_sockets)}+ Sock")
+
+        if min_es and min_es > 0:
+            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["es"] = {"min": int(min_es)}
+            labels.append(f"{int(min_es)}+ ES")
+        if min_dps and min_dps > 0:
+            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["dps"] = {"min": int(min_dps)}
+            labels.append(f"{int(min_dps)}+ DPS")
+        if min_ar and min_ar > 0:
+            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["ar"] = {"min": int(min_ar)}
+            labels.append(f"{int(min_ar)}+ AR")
+        if min_ev and min_ev > 0:
+            query["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["ev"] = {"min": int(min_ev)}
+            labels.append(f"{int(min_ev)}+ EV")
+
+        if corrupted_filter in {"true", "false"}:
+            query["filters"].setdefault("misc_filters", {"filters": {}})["filters"]["corrupted"] = {
+                "option": corrupted_filter
+            }
+            if corrupted_filter == "true":
+                labels.append("Corrupted")
+
+        for opt in selected_stats:
+            if not opt.checked or not opt.trade_ids:
+                continue
+            min_v = int(round(opt.min_value)) if (opt.min_value is not None and opt.min_value > 0) else None
+            _append_stat_filter(query["stats"], opt.trade_ids, min_v)
+            if opt.mod_kind == "skill":
+                labels.append(opt.mod_text.replace("Grants Skill: ", "").replace("Level ", "Lv"))
+            else:
+                labels.append(_short_mod_label(opt.mod_text, max_len=20))
+
+        return {"query": query, "sort": {"price": "asc"}}, labels
+
     def _build_unique_candidates(
         self,
         item: ParsedClipboardItem,
         status_option: str = "securable",
     ) -> list[tuple[dict, list[str]]]:
-        """Return progressively relaxed Trade2 queries for a Unique item.
-
-        Order preserves high-value features (Granted Skill Level, extra Rune Sockets,
-        Corrupted Implicits) so a Level 20 Frostflame Blueflame Bracers NEVER collapses
-        to generic 1 ex listings while Level 20 listings exist!
-        """
+        """Return progressively relaxed Trade2 queries for a Unique item."""
         base_query: dict = {
             "status": {"option": status_option},
             "stats": [{"type": "and", "filters": []}],
@@ -369,38 +671,27 @@ class PoE2TradeClient:
         if item.base_type and item.base_type != item.name:
             base_query["type"] = item.base_type
 
-        skill_filters: list[dict] = []
-        skill_labels: list[str] = []
+        skill_entries: list[tuple[list[str], Optional[int], str]] = []
         for sk_name, sk_lvl in item.granted_skills:
             sid = self._lookup_skill_stat_id(sk_name)
             if not sid:
                 continue
-            filt: dict = {"id": sid, "disabled": False}
-            if sk_lvl > 0:
-                filt["value"] = {"min": sk_lvl}
-                skill_labels.append(f"Lv{sk_lvl}+ {sk_name}")
-            else:
-                skill_labels.append(sk_name)
-            skill_filters.append(filt)
+            lbl = f"Lv{sk_lvl}+ {sk_name}" if sk_lvl > 0 else sk_name
+            skill_entries.append(([sid], sk_lvl if sk_lvl > 0 else None, lbl))
 
         extra_sockets = _is_extra_rune_sockets(item)
         socket_label = f"{item.sockets} Sockets" if extra_sockets else ""
 
-        corrupted_imp_filters: list[dict] = []
-        corrupted_imp_labels: list[str] = []
+        corrupted_imp_entries: list[tuple[list[str], Optional[int], str]] = []
         if item.corrupted and item.implicit_mods:
             for mod in item.implicit_mods:
-                sid = self._lookup_stat_id(mod, preferred_group="implicit")
-                if not sid:
+                ids = self._lookup_trade_ids(mod, "implicit")
+                if not ids:
                     continue
                 val = _extract_mod_numeric_value(mod)
-                filt = {"id": sid, "disabled": False}
-                if val is not None and val >= 1.0:
-                    min_v = int(val) if val <= 3 else max(1, int(round(val * 0.85)))
-                    filt["value"] = {"min": min_v}
-                corrupted_imp_filters.append(filt)
-                corrupted_imp_labels.append(_short_mod_label(mod))
-                if len(corrupted_imp_filters) >= 2:
+                min_v = (int(val) if val <= 3 else max(1, int(round(val * 0.85)))) if (val and val >= 1.0) else None
+                corrupted_imp_entries.append((ids, min_v, _short_mod_label(mod)))
+                if len(corrupted_imp_entries) >= 2:
                     break
 
         def _make_payload(
@@ -412,25 +703,25 @@ class PoE2TradeClient:
         ) -> tuple[dict, list[str]]:
             q = copy.deepcopy(base_query)
             labels: list[str] = []
-            sfilters: list[dict] = []
-            if use_skills and skill_filters:
-                sfilters.extend(copy.deepcopy(skill_filters))
-                labels.extend(skill_labels)
+            if use_skills and skill_entries:
+                for ids, min_v, lbl in skill_entries:
+                    _append_stat_filter(q["stats"], ids, min_v)
+                    labels.append(lbl)
             if use_sockets and extra_sockets:
                 q["filters"].setdefault("equipment_filters", {"filters": {}})["filters"]["rune_sockets"] = {
                     "min": item.sockets
                 }
                 labels.append(socket_label)
-            if use_corrupted_implicits and corrupted_imp_filters:
-                sfilters.extend(copy.deepcopy(corrupted_imp_filters))
-                labels.extend(corrupted_imp_labels)
+            if use_corrupted_implicits and corrupted_imp_entries:
+                for ids, min_v, lbl in corrupted_imp_entries:
+                    _append_stat_filter(q["stats"], ids, min_v)
+                    labels.append(lbl)
             if corrupted_opt is not None:
                 q["filters"].setdefault("misc_filters", {"filters": {}})["filters"]["corrupted"] = {
                     "option": corrupted_opt
                 }
                 if corrupted_opt == "true":
                     labels.append("Corrupted")
-            q["stats"][0]["filters"] = sfilters
             if extra_note:
                 labels.append(extra_note)
             return {"query": q, "sort": {"price": "asc"}}, labels
@@ -445,26 +736,20 @@ class PoE2TradeClient:
                 candidates.append(cand)
 
         if item.corrupted:
-            # Tier 1: Exact valuable features (Skill + Extra Sockets + Corrupted Implicit + Corrupted)
-            if skill_filters or extra_sockets or corrupted_imp_filters:
+            if skill_entries or extra_sockets or corrupted_imp_entries:
                 _add(_make_payload(True, True, True, "true"))
-            # Tier 2: Core value features (Skill + Extra Sockets, drop specific implicit/corrupted lock)
-            if skill_filters and extra_sockets:
+            if skill_entries and extra_sockets:
                 _add(_make_payload(True, True, False, None))
-            # Tier 3: Granted Skill alone (critical for Lv19/20 skill Uniques!)
-            if skill_filters:
+            if skill_entries:
                 _add(_make_payload(True, False, False, None))
             elif extra_sockets:
                 _add(_make_payload(False, True, False, None))
-            # Tier 4: Corrupted unique fallback
             _add(_make_payload(False, False, False, "true"))
-            # Tier 5: Base unique fallback
             _add(_make_payload(False, False, False, None, extra_note="Sin filtro exacto (base)"))
         else:
-            # Uncorrupted Unique
-            if skill_filters or extra_sockets:
+            if skill_entries or extra_sockets:
                 _add(_make_payload(True, True, False, "false"))
-                if skill_filters:
+                if skill_entries:
                     _add(_make_payload(True, False, False, None))
             _add(_make_payload(False, False, False, "false"))
             _add(_make_payload(False, False, False, None))
@@ -476,28 +761,29 @@ class PoE2TradeClient:
         item: ParsedClipboardItem,
         status_option: str = "securable",
     ) -> list[tuple[dict, list[str]]]:
-        """Return progressively relaxed Trade2 queries for a Rare item, prioritizing high-value mods."""
+        """Return progressively relaxed Trade2 queries for a Rare item, prioritizing top 2-3 high-value mods."""
         cat_id = _ITEM_CLASS_TO_CATEGORY.get(item.item_class.strip().lower(), "")
 
-        # Score and rank matched mods by PoE 2 value importance
-        scored_mods: list[tuple[float, str, str, Optional[float]]] = []
+        scored_mods: list[tuple[float, list[str], str, Optional[float]]] = []
         mod_pool: list[tuple[str, str]] = (
-            [(m, "fractured") for m in item.fractured_mods]
+            [(m, "desecrated") for m in item.desecrated_mods]
+            + [(m, "fractured") for m in item.fractured_mods]
             + [(m, "explicit") for m in item.explicit_mods]
             + [(m, "implicit") for m in item.implicit_mods]
+            + [(m, "rune") for m in item.rune_mods]
         )
-        used_sids: set[str] = set()
+        seen_pats: set[str] = set()
         for mod, grp in mod_pool:
-            sid = self._lookup_stat_id(mod, preferred_group=grp)
-            if not sid or sid in used_sids:
+            pat = _normalize_mod_pattern(mod)
+            if pat in seen_pats:
                 continue
-            used_sids.add(sid)
-            weight = 1.0
-            for rx, w in _RARE_MOD_PRIORITY:
-                if rx.search(mod):
-                    weight = max(weight, w)
+            ids = self._lookup_trade_ids(mod, grp)
+            if not ids:
+                continue
+            seen_pats.add(pat)
+            weight = _mod_priority(mod, grp)
             val = _extract_mod_numeric_value(mod)
-            scored_mods.append((weight, sid, mod, val))
+            scored_mods.append((weight, ids, mod, val))
         scored_mods.sort(key=lambda x: x[0], reverse=True)
 
         es_val = 0.0
@@ -541,24 +827,21 @@ class PoE2TradeClient:
                     }
                     labels.append(f"{item.sockets} Sockets")
 
-            stat_filters: list[dict] = []
-            for _w, sid, mod, val in scored_mods[:max_mods]:
-                filt: dict = {"id": sid, "disabled": False}
-                if val is not None and val >= 1.0:
-                    min_v = int(val) if val <= 4 else max(1, int(round(val * ratio)))
-                    filt["value"] = {"min": min_v}
-                stat_filters.append(filt)
+            for _w, ids, mod, val in scored_mods[:max_mods]:
+                min_v = (
+                    (int(val) if val <= 4 else max(1, int(round(val * ratio))))
+                    if (val is not None and val >= 1.0)
+                    else None
+                )
+                _append_stat_filter(query["stats"], ids, min_v)
                 labels.append(_short_mod_label(mod, max_len=20))
-            query["stats"][0]["filters"] = stat_filters
             return {"query": query, "sort": {"price": "asc"}}, labels
 
         cands: list[tuple[dict, list[str]]] = []
         if scored_mods:
-            cands.append(_make_rare(4, 0.80, True))
-            if len(scored_mods) >= 3:
-                cands.append(_make_rare(3, 0.75, True))
+            cands.append(_make_rare(3, 0.80, True))
             if len(scored_mods) >= 2:
-                cands.append(_make_rare(2, 0.70, False))
+                cands.append(_make_rare(2, 0.80, False))
         else:
             cands.append(_make_rare(0, 0.80, True))
         return cands
@@ -579,13 +862,13 @@ class PoE2TradeClient:
         cands = self.build_search_candidates(item, status_option="securable")
         return cands[0][0]
 
-    def build_prefiltered_url(self, item: ParsedClipboardItem, league: str) -> str:
+    def build_prefiltered_url(self, item: ParsedClipboardItem, league: str, payload: Optional[dict] = None) -> str:
         """Build a browser URL with pre-filled ?q= JSON so 1-click Trade2 opens the exact filters."""
         league_q = urllib.parse.quote(league)
         base = f"{TRADE2_BASE}/trade2/search/poe2/{league_q}"
         try:
-            payload = self.build_search_payload(item)
-            q_json = json.dumps(payload, separators=(",", ":"))
+            p = payload if payload is not None else self.build_search_payload(item)
+            q_json = json.dumps(p, separators=(",", ":"))
             encoded = urllib.parse.quote(q_json, safe="")
             full = f"{base}?q={encoded}"
             return full if len(full) <= 1850 else base
@@ -634,14 +917,215 @@ class PoE2TradeClient:
 
         return None, last_err or "error API"
 
+    def _fetch_listings_for_query(
+        self,
+        qid: str,
+        result_ids: list[str],
+        total: int,
+        labels: list[str],
+        status_opt: str,
+        search_url: str,
+        rates: EconomyRates,
+    ) -> TradeListingQuote:
+        """Fetch top 10 cheapest listings and build full TradeListingQuote with TradeListingEntry rows."""
+        top_ids = ",".join(result_ids[:10])
+        try:
+            fr = self.session.get(
+                f"{TRADE2_BASE}/api/trade2/fetch/{top_ids}",
+                params={"query": qid, "realm": "poe2"},
+                timeout=self.timeout,
+            )
+            if fr.status_code != 200:
+                return TradeListingQuote(
+                    total_matches=total,
+                    applied_filters=labels,
+                    status_option=status_opt,
+                    search_url=search_url,
+                    query_id=qid,
+                    error_reason=f"fetch HTTP {fr.status_code}",
+                )
+            fdata = fr.json()
+        except Exception as exc:
+            logger.debug("Trade2 fetch failed: %s", exc)
+            return TradeListingQuote(
+                total_matches=total,
+                applied_filters=labels,
+                status_option=status_opt,
+                search_url=search_url,
+                query_id=qid,
+                error_reason="error al leer ofertas",
+            )
+
+        ex_values: list[float] = []
+        samples: list[str] = []
+        listing_rows: list[TradeListingEntry] = []
+        seen_accounts: set[str] = set()
+
+        for row in fdata.get("result", []):
+            if not isinstance(row, dict):
+                continue
+            listing = row.get("listing") or {}
+            acct_obj = listing.get("account") or {}
+            acct = str(acct_obj.get("name") or "")
+            acct_low = acct.lower()
+            if acct_low and acct_low in seen_accounts:
+                continue
+            price = listing.get("price") or {}
+            amount = price.get("amount")
+            currency = str(price.get("currency", "")).lower()
+            if not amount or float(amount) <= 0:
+                continue
+            amt = float(amount)
+            ex_v = self._to_exalted(amt, currency, rates)
+            if ex_v is not None and ex_v > 0:
+                if acct_low:
+                    seen_accounts.add(acct_low)
+                ex_values.append(ex_v)
+                short_c = {"divine": "d", "exalted": "ex", "chaos": "c", "mirror": "mir"}.get(currency, currency)
+                plbl = f"{amt:g}{short_c}"
+                if len(samples) < 4:
+                    samples.append(plbl)
+                listing_rows.append(
+                    TradeListingEntry(
+                        price_amount=amt,
+                        price_currency=currency,
+                        price_label=plbl,
+                        exalted_value=ex_v,
+                        account_name=acct,
+                        indexed_ago=_format_indexed_ago(str(listing.get("indexed") or "")),
+                        is_instant_buyout=(status_opt == "securable" or bool(listing.get("fee"))),
+                        item_summary=_summarize_listed_item(row.get("item") or {}),
+                    )
+                )
+
+        if not ex_values:
+            return TradeListingQuote(
+                total_matches=total,
+                applied_filters=labels,
+                status_option=status_opt,
+                search_url=search_url,
+                query_id=qid,
+            )
+
+        clean = sorted(ex_values)
+        if len(clean) >= 6:
+            trimmed = clean[2:7]
+        elif len(clean) >= 4:
+            trimmed = clean[1:]
+        else:
+            trimmed = clean
+
+        return TradeListingQuote(
+            total_matches=total,
+            median_exalted=float(statistics.median(trimmed)),
+            min_exalted=float(trimmed[0]),
+            max_exalted=float(trimmed[-1]),
+            sample_prices=samples,
+            listings=listing_rows,
+            applied_filters=labels,
+            status_option=status_opt,
+            search_url=search_url,
+            query_id=qid,
+        )
+
+    def search_custom_filters(
+        self,
+        item: ParsedClipboardItem,
+        selected_stats: list[InteractiveStatOption],
+        league: str,
+        rates: EconomyRates,
+        status_option: str = "securable",
+        use_base_type: bool = False,
+        min_ilvl: Optional[int] = None,
+        min_sockets: Optional[int] = None,
+        min_es: Optional[int] = None,
+        min_dps: Optional[int] = None,
+        min_ar: Optional[int] = None,
+        min_ev: Optional[int] = None,
+        corrupted_filter: Optional[str] = None,
+    ) -> TradeListingQuote:
+        """Execute an exact live Trade2 search for the user's selected checkboxes in the interactive popup."""
+        self._ensure_stats_loaded()
+        resolved_league = self._resolve_trade_league(league)
+        league_q = urllib.parse.quote(resolved_league)
+
+        payload, labels = self.build_custom_payload(
+            item=item,
+            selected_stats=selected_stats,
+            status_option=status_option,
+            use_base_type=use_base_type,
+            min_ilvl=min_ilvl,
+            min_sockets=min_sockets,
+            min_es=min_es,
+            min_dps=min_dps,
+            min_ar=min_ar,
+            min_ev=min_ev,
+            corrupted_filter=corrupted_filter,
+        )
+        cache_key = resolved_league + "::" + json.dumps(payload, sort_keys=True)
+        cached = self._quote_cache.get(cache_key)
+        if cached is not None and (time.monotonic() - cached[0]) < 45.0:
+            return cached[1]
+
+        fallback_url = self.build_prefiltered_url(item, resolved_league, payload=payload)
+
+        sdata, err = self._post_search(league_q, payload)
+        actual_status = status_option
+
+        # If Instant Buyout returned 0 results, automatically check Online ("available")
+        if not err and isinstance(sdata, dict) and not (sdata.get("result") or []) and status_option == "securable":
+            avail_payload = copy.deepcopy(payload)
+            avail_payload["query"]["status"] = {"option": "available"}
+            sdata2, err2 = self._post_search(league_q, avail_payload)
+            if not err2 and isinstance(sdata2, dict) and (sdata2.get("result") or []):
+                sdata = sdata2
+                actual_status = "available"
+
+        if err or not isinstance(sdata, dict):
+            return TradeListingQuote(
+                total_matches=0,
+                applied_filters=labels,
+                status_option=actual_status,
+                search_url=fallback_url,
+                error_reason=err or "sin respuesta",
+            )
+
+        qid = str(sdata.get("id", ""))
+        result_ids = [str(x) for x in (sdata.get("result") or [])]
+        total = int(sdata.get("total", 0) or 0)
+        search_url = f"{TRADE2_BASE}/trade2/search/poe2/{league_q}/{qid}" if qid else fallback_url
+
+        if not qid or not result_ids:
+            return TradeListingQuote(
+                total_matches=total,
+                applied_filters=labels,
+                status_option=actual_status,
+                search_url=search_url,
+                query_id=qid,
+                error_reason="0 ofertas con esos filtros",
+            )
+
+        quote = self._fetch_listings_for_query(
+            qid=qid,
+            result_ids=result_ids,
+            total=total,
+            labels=labels,
+            status_opt=actual_status,
+            search_url=search_url,
+            rates=rates,
+        )
+        if quote.median_exalted is not None:
+            self._quote_cache[cache_key] = (time.monotonic(), quote)
+        return quote
+
     def search_item_prices(
         self,
         item: ParsedClipboardItem,
         league: str,
         rates: EconomyRates,
     ) -> Optional[TradeListingQuote]:
-        """Execute live Trade2 search with smart tier relaxation + buyout preference + price-fixer trim."""
-        cache_key = (league, item.raw_text)
+        """Execute automatic live Trade2 search with smart tier relaxation + buyout preference."""
+        cache_key = f"auto::{league}::{item.raw_text}"
         cached = self._quote_cache.get(cache_key)
         if cached is not None and (time.monotonic() - cached[0]) < 45.0:
             return cached[1]
@@ -650,16 +1134,12 @@ class PoE2TradeClient:
         league_q = urllib.parse.quote(resolved_league)
         fallback_url = self.build_prefiltered_url(item, resolved_league)
 
-        # Build prioritized search queue:
-        # 1. Try Instant Buyout ("securable") on strict & core feature tiers
-        # 2. Before dropping core features (like Granted Skill), try Online ("available") on the core tier!
         sec_cands = self.build_search_candidates(item, status_option="securable")
         search_plan: list[tuple[dict, list[str], str]] = []
         if sec_cands:
             search_plan.append((sec_cands[0][0], sec_cands[0][1], "securable"))
             if len(sec_cands) >= 2:
                 search_plan.append((sec_cands[1][0], sec_cands[1][1], "securable"))
-            # Pick the best core tier (keeps Granted Skill if present) for an "available" retry
             core_idx = 1 if (len(sec_cands) >= 2 and item.granted_skills) else 0
             avail_payload = copy.deepcopy(sec_cands[core_idx][0])
             avail_payload["query"]["status"] = {"option": "available"}
@@ -674,12 +1154,10 @@ class PoE2TradeClient:
         best_status = "securable"
         last_error = ""
 
-        # Cap at 4 POSTs per hover check so responses stay snappy and rate-limit safe
         for payload, labels, status_opt in search_plan[:4]:
             sdata, err = self._post_search(league_q, payload)
             if err:
                 last_error = err
-                # Abort immediately on hard errors (403 / 429 / network)
                 if "403" in err or "rate limit" in err or "sin conexión" in err or "timeout" in err:
                     break
                 continue
@@ -708,102 +1186,26 @@ class PoE2TradeClient:
         )
 
         if not best_qid or not best_result_ids:
-            quote = TradeListingQuote(
-                total_matches=best_total,
-                applied_filters=best_labels,
-                status_option=best_status,
-                search_url=search_url,
-                query_id=best_qid,
-                error_reason=last_error or ("sin ofertas" if not last_error else ""),
-            )
-            return quote
-
-        # Fetch top 10 cheapest listings
-        top_ids = ",".join(best_result_ids[:10])
-        try:
-            fr = self.session.get(
-                f"{TRADE2_BASE}/api/trade2/fetch/{top_ids}",
-                params={"query": best_qid, "realm": "poe2"},
-                timeout=self.timeout,
-            )
-            if fr.status_code != 200:
-                return TradeListingQuote(
-                    total_matches=best_total,
-                    applied_filters=best_labels,
-                    status_option=best_status,
-                    search_url=search_url,
-                    query_id=best_qid,
-                    error_reason=f"fetch HTTP {fr.status_code}",
-                )
-            fdata = fr.json()
-        except Exception as exc:
-            logger.debug("Trade2 fetch failed: %s", exc)
             return TradeListingQuote(
                 total_matches=best_total,
                 applied_filters=best_labels,
                 status_option=best_status,
                 search_url=search_url,
                 query_id=best_qid,
-                error_reason="error al leer ofertas",
+                error_reason=last_error or "sin ofertas",
             )
 
-        ex_values: list[float] = []
-        samples: list[str] = []
-        seen_accounts: set[str] = set()
-        for row in fdata.get("result", []):
-            if not isinstance(row, dict):
-                continue
-            listing = row.get("listing") or {}
-            acct = str(((listing.get("account") or {}).get("name")) or "").lower()
-            if acct and acct in seen_accounts:
-                continue
-            price = listing.get("price") or {}
-            amount = price.get("amount")
-            currency = str(price.get("currency", "")).lower()
-            if not amount or float(amount) <= 0:
-                continue
-            amt = float(amount)
-            ex_v = self._to_exalted(amt, currency, rates)
-            if ex_v is not None and ex_v > 0:
-                if acct:
-                    seen_accounts.add(acct)
-                ex_values.append(ex_v)
-                if len(samples) < 4:
-                    short_c = {"divine": "d", "exalted": "ex", "chaos": "c", "mirror": "mir"}.get(
-                        currency, currency
-                    )
-                    samples.append(f"{amt:g}{short_c}")
-
-        if not ex_values:
-            return TradeListingQuote(
-                total_matches=best_total,
-                applied_filters=best_labels,
-                status_option=best_status,
-                search_url=search_url,
-                query_id=best_qid,
-            )
-
-        # Trim extreme bottom outliers (price fixers) and take robust market estimate
-        clean = sorted(ex_values)
-        if len(clean) >= 6:
-            trimmed = clean[2:7]
-        elif len(clean) >= 4:
-            trimmed = clean[1:]
-        else:
-            trimmed = clean
-
-        quote = TradeListingQuote(
-            total_matches=best_total,
-            median_exalted=float(statistics.median(trimmed)),
-            min_exalted=float(trimmed[0]),
-            max_exalted=float(trimmed[-1]),
-            sample_prices=samples,
-            applied_filters=best_labels,
-            status_option=best_status,
+        quote = self._fetch_listings_for_query(
+            qid=best_qid,
+            result_ids=best_result_ids,
+            total=best_total,
+            labels=best_labels,
+            status_opt=best_status,
             search_url=search_url,
-            query_id=best_qid,
+            rates=rates,
         )
-        self._quote_cache[cache_key] = (time.monotonic(), quote)
+        if quote.median_exalted is not None:
+            self._quote_cache[cache_key] = (time.monotonic(), quote)
         return quote
 
     @staticmethod

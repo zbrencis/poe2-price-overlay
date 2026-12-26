@@ -199,6 +199,7 @@ class ParsedClipboardItem:
     enchant_mods: list[str] = field(default_factory=list)
     rune_mods: list[str] = field(default_factory=list)
     fractured_mods: list[str] = field(default_factory=list)
+    desecrated_mods: list[str] = field(default_factory=list)
     properties: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -206,6 +207,33 @@ class ParsedClipboardItem:
         if self.name and self.base_type and self.name != self.base_type:
             return f"{self.name} ({self.base_type})"
         return self.name or self.base_type or "Unknown Item"
+
+
+@dataclass
+class InteractiveStatOption:
+    """One selectable stat row in the interactive F8/Ctrl+C price-check popup."""
+
+    mod_text: str
+    mod_kind: str  # "skill" | "desecrated" | "fractured" | "implicit" | "rune" | "enchant" | "explicit"
+    trade_ids: list[str] = field(default_factory=list)
+    rolled_value: Optional[float] = None
+    min_value: Optional[float] = None
+    checked: bool = False
+    priority: float = 0.0
+
+
+@dataclass
+class TradeListingEntry:
+    """Single live Trade2 market listing displayed inside the interactive price-check popup."""
+
+    price_amount: float
+    price_currency: str
+    price_label: str
+    exalted_value: float
+    account_name: str = ""
+    indexed_ago: str = ""
+    is_instant_buyout: bool = False
+    item_summary: str = ""
 
 
 @dataclass
@@ -217,6 +245,7 @@ class TradeListingQuote:
     min_exalted: Optional[float] = None
     max_exalted: Optional[float] = None
     sample_prices: list[str] = field(default_factory=list)
+    listings: list[TradeListingEntry] = field(default_factory=list)
     applied_filters: list[str] = field(default_factory=list)
     status_option: str = ""
     search_url: str = ""

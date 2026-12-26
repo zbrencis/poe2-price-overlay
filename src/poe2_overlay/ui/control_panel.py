@@ -49,6 +49,7 @@ from ..session_tracker import SessionLootTracker
 from ..trade_api import PoE2TradeClient
 from ..updater import UpdateInfo, check_for_update, download_installer, launch_silent_installer
 from .overlay_window import PriceOverlayWindow
+from .price_check_popup import PriceCheckPopup
 from .zone_selector import ZoneSelectorDialog
 
 logger = logging.getLogger(__name__)
@@ -304,6 +305,8 @@ class ControlPanelWindow(QMainWindow):
             show_zone_totals=config.show_zone_totals,
             badge_opacity=config.badge_opacity,
         )
+        self.price_popup = PriceCheckPopup(self.trade_client)
+        self.price_popup.trade_url_changed.connect(self._set_last_trade_url)
 
         self.setWindowTitle(f"PoE 2 Price Overlay v{__version__} — Ritual / Inventario / Stash / Trade2")
         self.setWindowIcon(_make_tray_icon())
@@ -468,6 +471,11 @@ class ControlPanelWindow(QMainWindow):
         self.live_trade_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.live_trade_cb)
 
+        self.interactive_popup_cb = QCheckBox("Popup interactivo con checkboxes de stats (estilo Exiled Exchange 2)")
+        self.interactive_popup_cb.setChecked(self.config.interactive_price_check)
+        self.interactive_popup_cb.stateChanged.connect(self._on_settings_changed)
+        hk_form.addRow(self.interactive_popup_cb)
+
         self.auto_ctrl_c_cb = QCheckBox("Mostrar precio automáticamente al pulsar Ctrl+C sobre un ítem")
         self.auto_ctrl_c_cb.setChecked(self.config.auto_price_on_ctrl_c)
         self.auto_ctrl_c_cb.stateChanged.connect(self._on_settings_changed)
@@ -599,7 +607,15 @@ class ControlPanelWindow(QMainWindow):
         self._sig_scan_press.connect(self._handle_scan_press)
         self._sig_scan_release.connect(self._handle_scan_release)
         self._sig_hover_press.connect(self._handle_hover_press)
-        self._sig_clear_press.connect(self.overlay.clear_all)
+        self._sig_clear_press.connect(self._handle_clear_press)
+
+    def _handle_clear_press(self) -> None:
+        self.overlay.clear_all()
+        self.price_popup.hide()
+
+    def _set_last_trade_url(self, url: str) -> None:
+        if url:
+            self._last_trade_url = url
 
     def _start_hotkeys(self) -> None:
         self.hotkeys = GlobalHotkeyManager(
@@ -630,6 +646,7 @@ class ControlPanelWindow(QMainWindow):
         self.config.auto_scan_ritual_reroll = self.ritual_reroll_cb.isChecked()
         self.config.read_stack_sizes = self.stacks_cb.isChecked()
         self.config.live_trade_for_rares = self.live_trade_cb.isChecked()
+        self.config.interactive_price_check = self.interactive_popup_cb.isChecked()
         self.config.auto_price_on_ctrl_c = self.auto_ctrl_c_cb.isChecked()
         self.config.divine_alert_sound = self.divine_alert_cb.isChecked()
         self.config.highlight_best_pick = self.divine_alert_cb.isChecked()
@@ -915,6 +932,39 @@ class ControlPanelWindow(QMainWindow):
             self.overlay.show_toast("El portapapeles no contiene un ítem válido de PoE 2")
             return
 
+        # Open interactive Exiled-Exchange-2-style checkbox popup for Uniques, Rares, and Magic items
+        if (
+            self.config.interactive_price_check
+            and self.config.live_trade_for_rares
+            and parsed.locale == "en"
+            and parsed.rarity in {"Unique", "Rare", "Magic"}
+        ):
+            self.overlay.clear_hover_result()
+            base_floor_lbl = ""
+            if parsed.rarity == "Unique":
+                base_entry = self.catalog.lookup_by_name(
+                    name=parsed.name,
+                    base_type=parsed.base_type,
+                    corrupted=True if parsed.corrupted else None,
+                )
+                if base_entry is not None:
+                    base_floor_lbl, _ = format_price(
+                        base_entry.exalted_value,
+                        base_entry.divine_value,
+                        display_unit=self.config.display_unit,
+                    )
+            self.price_popup.open_for_item(
+                item=parsed,
+                league=self.catalog.league,
+                rates=self.catalog.rates,
+                screen_x=cx,
+                screen_y=cy,
+                display_unit=self.config.display_unit,
+                base_floor_label=base_floor_lbl,
+            )
+            self.status_label.setText(f"Price Check interactivo: {parsed.display_name}")
+            return
+
         needs_live_trade = (
             self.config.live_trade_for_rares
             and parsed.locale == "en"
@@ -1181,6 +1231,7 @@ class ControlPanelWindow(QMainWindow):
         self._ritual_watcher.stop()
         self._price_refresh_timer.stop()
         self.hotkeys.stop()
+        self.price_popup.close()
         self.overlay.close()
         self.tray.hide()
         self.close()
@@ -1189,6 +1240,7 @@ class ControlPanelWindow(QMainWindow):
         self._ritual_watcher.stop()
         self._price_refresh_timer.stop()
         self.hotkeys.stop()
+        self.price_popup.close()
         self.overlay.close()
         self.tray.hide()
         super().closeEvent(event)

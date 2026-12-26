@@ -129,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_check:
         from . import alerts, clipboard_parser, config, grid_detector, hotkeys, models, pricing, scanner, screen_capture, session_tracker, stack_reader, trade_api, updater
-        from .ui import control_panel, overlay_window, zone_selector
+        from .ui import control_panel, overlay_window, price_check_popup, zone_selector
 
         _ = (
             alerts,
@@ -147,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
             updater,
             control_panel,
             overlay_window,
+            price_check_popup,
             zone_selector,
         )
         return 0

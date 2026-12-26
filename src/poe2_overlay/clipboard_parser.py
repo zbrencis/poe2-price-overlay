@@ -270,6 +270,8 @@ def parse_poe2_clipboard(raw_text: str) -> Optional[ParsedClipboardItem]:
             item.implicit_mods.extend(remaining)
         elif all(any(t in l.lower() for t in ("(fractured)", "(fracturado)")) for l in remaining):
             item.fractured_mods.extend(remaining)
+        elif all(any(t in l.lower() for t in ("(desecrated)", "(profanado)")) for l in remaining):
+            item.desecrated_mods.extend(remaining)
         else:
             mod_sections.append(remaining)
 
@@ -285,6 +287,8 @@ def parse_poe2_clipboard(raw_text: str) -> Optional[ParsedClipboardItem]:
                     item.enchant_mods.append(line)
                 elif "(fractured)" in llow or "(fracturado)" in llow:
                     item.fractured_mods.append(line)
+                elif "(desecrated)" in llow or "(profanado)" in llow:
+                    item.desecrated_mods.append(line)
                 else:
                     item.explicit_mods.append(line)
 
@@ -309,7 +313,13 @@ def _evaluate_rare_item(item: ParsedClipboardItem, ex_per_div: float) -> tuple[f
     """Heuristic PoE 2 Rare/Magic gear valuation (English & Spanish mods)."""
     score = 0.0
     notes: list[str] = []
-    all_mods = item.implicit_mods + item.explicit_mods + item.fractured_mods + item.enchant_mods
+    all_mods = (
+        item.implicit_mods
+        + item.explicit_mods
+        + item.desecrated_mods
+        + item.fractured_mods
+        + item.enchant_mods
+    )
 
     total_res = 0.0
     chaos_res = 0.0

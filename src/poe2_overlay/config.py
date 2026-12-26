@@ -40,6 +40,7 @@ class OverlayConfig:
     auto_scan_ritual_reroll: bool = True
     read_stack_sizes: bool = True
     live_trade_for_rares: bool = True
+    interactive_price_check: bool = True
     auto_price_on_ctrl_c: bool = True
     divine_alert_sound: bool = True
     divine_alert_threshold: float = 1.0
@@ -120,6 +121,7 @@ class OverlayConfig:
             "auto_scan_ritual_reroll": self.auto_scan_ritual_reroll,
             "read_stack_sizes": self.read_stack_sizes,
             "live_trade_for_rares": self.live_trade_for_rares,
+            "interactive_price_check": self.interactive_price_check,
             "auto_price_on_ctrl_c": self.auto_price_on_ctrl_c,
             "divine_alert_sound": self.divine_alert_sound,
             "divine_alert_threshold": self.divine_alert_threshold,
@@ -150,6 +152,7 @@ class OverlayConfig:
             auto_scan_ritual_reroll=bool(data.get("auto_scan_ritual_reroll", cls.auto_scan_ritual_reroll)),
             read_stack_sizes=bool(data.get("read_stack_sizes", cls.read_stack_sizes)),
             live_trade_for_rares=bool(data.get("live_trade_for_rares", cls.live_trade_for_rares)),
+            interactive_price_check=bool(data.get("interactive_price_check", cls.interactive_price_check)),
             auto_price_on_ctrl_c=bool(data.get("auto_price_on_ctrl_c", cls.auto_price_on_ctrl_c)),
             divine_alert_sound=bool(data.get("divine_alert_sound", cls.divine_alert_sound)),
             divine_alert_threshold=float(data.get("divine_alert_threshold", cls.divine_alert_threshold)),
