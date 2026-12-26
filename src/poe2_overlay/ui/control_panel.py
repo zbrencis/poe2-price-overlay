@@ -40,7 +40,7 @@ from ..alerts import find_divine_jackpots, play_divine_chime
 from ..clipboard_parser import price_clipboard_item
 from ..config import OverlayConfig
 from ..grid_detector import compute_zone_signature, is_panel_open
-from ..hotkeys import GlobalHotkeyManager, trigger_copy_and_read_clipboard
+from ..hotkeys import GlobalHotkeyManager, SENTINEL_TEXT, trigger_copy_and_read_clipboard
 from ..models import ClipboardPriceResult, DetectedItem, ScanZone, format_price
 from ..pricing import PriceCatalog, PricingClient
 from ..scanner import GridItemScanner
@@ -237,6 +237,7 @@ class ControlPanelWindow(QMainWindow):
         self._active_zone_types: set[str] = set()
         self._ritual_closed_streak: int = 0
         self._last_alerted_jackpot: str = ""
+        self._suppress_clipboard_until: float = 0.0
 
         self.overlay = PriceOverlayWindow(
             display_unit=config.display_unit,
@@ -255,6 +256,9 @@ class ControlPanelWindow(QMainWindow):
         self._connect_hotkey_signals()
         self._start_hotkeys()
         self._setup_timers()
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.dataChanged.connect(self._on_clipboard_changed)
         self.refresh_prices(force=False)
         QTimer.singleShot(2200, lambda: self.check_for_updates(manual=False))
 
@@ -400,10 +404,15 @@ class ControlPanelWindow(QMainWindow):
         self.stacks_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.stacks_cb)
 
-        self.live_trade_cb = QCheckBox("Búsqueda en vivo en PoE 2 Trade para ítems Raros (F8)")
+        self.live_trade_cb = QCheckBox("Búsqueda en vivo en PoE 2 Trade para ítems Raros (F8 / Ctrl+C)")
         self.live_trade_cb.setChecked(self.config.live_trade_for_rares)
         self.live_trade_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.live_trade_cb)
+
+        self.auto_ctrl_c_cb = QCheckBox("Mostrar precio automáticamente al pulsar Ctrl+C sobre un ítem")
+        self.auto_ctrl_c_cb.setChecked(self.config.auto_price_on_ctrl_c)
+        self.auto_ctrl_c_cb.stateChanged.connect(self._on_settings_changed)
+        hk_form.addRow(self.auto_ctrl_c_cb)
 
         self.divine_alert_cb = QCheckBox("Alerta sonora y banner para ítems ≥ 1 Divine + marca ★ TOP")
         self.divine_alert_cb.setChecked(self.config.divine_alert_sound)
@@ -562,6 +571,7 @@ class ControlPanelWindow(QMainWindow):
         self.config.auto_scan_ritual_reroll = self.ritual_reroll_cb.isChecked()
         self.config.read_stack_sizes = self.stacks_cb.isChecked()
         self.config.live_trade_for_rares = self.live_trade_cb.isChecked()
+        self.config.auto_price_on_ctrl_c = self.auto_ctrl_c_cb.isChecked()
         self.config.divine_alert_sound = self.divine_alert_cb.isChecked()
         self.config.highlight_best_pick = self.divine_alert_cb.isChecked()
         self.config.only_when_poe2_focused = self.poe_only_checkbox.isChecked()
@@ -800,6 +810,25 @@ class ControlPanelWindow(QMainWindow):
                     f"(usa {self.config.hover_hotkey.upper()} para raros)"
                 )
 
+    def _on_clipboard_changed(self) -> None:
+        """Instantly price any PoE 2 item copied directly with Ctrl+C in-game (works even if PoE 2 runs as Admin)."""
+        if not self.config.auto_price_on_ctrl_c or self.catalog is None:
+            return
+        if time.monotonic() < self._suppress_clipboard_until:
+            return
+        if self.config.only_when_poe2_focused and not is_poe2_foreground():
+            return
+        cb = QApplication.clipboard()
+        if cb is None:
+            return
+        raw = cb.text()
+        if not raw or raw == SENTINEL_TEXT:
+            return
+        if "Rarity:" not in raw and "Rareza:" not in raw:
+            return
+        cx, cy = get_cursor_pos()
+        self._price_and_show_hover_text(raw, cx, cy)
+
     def _handle_hover_press(self) -> None:
         if self.config.only_when_poe2_focused and not is_poe2_foreground():
             return
@@ -808,13 +837,19 @@ class ControlPanelWindow(QMainWindow):
             return
 
         cx, cy = get_cursor_pos()
+        self._suppress_clipboard_until = time.monotonic() + 0.85
         raw = trigger_copy_and_read_clipboard()
         if not raw:
             self.overlay.show_toast(
-                "Pon el ratón sobre un ítem en PoE 2 y pulsa " + self.config.hover_hotkey.upper()
+                f"No se copió el ítem con {self.config.hover_hotkey.upper()} — prueba pulsar Ctrl+C directo sobre el ítem"
             )
             return
 
+        self._price_and_show_hover_text(raw, cx, cy)
+
+    def _price_and_show_hover_text(self, raw: str, cx: int, cy: int) -> None:
+        if self.catalog is None:
+            return
         res: Optional[ClipboardPriceResult] = price_clipboard_item(
             raw_text=raw,
             catalog=self.catalog,
