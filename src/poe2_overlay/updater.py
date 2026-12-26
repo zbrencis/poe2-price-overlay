@@ -1,12 +1,15 @@
-"""In-app 1-click auto-updater backed by GitHub Releases."""
+"""In-app 1-click auto-updater backed by GitHub Releases (supports both EXE and signed-Python modes)."""
 
 from __future__ import annotations
 
 import logging
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -34,6 +37,12 @@ class UpdateInfo:
     installer_name: str = ""
     installer_url: str = ""
     installer_size_bytes: int = 0
+    source_zip_url: str = ""
+
+
+def is_frozen_exe() -> bool:
+    """Return True when running inside a PyInstaller frozen executable."""
+    return bool(getattr(sys, "frozen", False))
 
 
 def parse_semver(version: str) -> tuple[int, ...]:
@@ -58,7 +67,7 @@ def check_for_update(
     repo: str = GITHUB_REPO,
     timeout: float = 8.0,
 ) -> UpdateInfo:
-    """Query GitHub Releases API for the latest release and Windows Setup.exe asset."""
+    """Query GitHub Releases API for the latest release and Windows Setup.exe + source zip."""
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     r = requests.get(
         url,
@@ -72,6 +81,7 @@ def check_for_update(
     latest = tag.lstrip("vV") or current_version
     release_url = str(data.get("html_url") or f"https://github.com/{repo}/releases")
     notes = str(data.get("body") or "").strip()
+    source_zip_url = str(data.get("zipball_url") or f"https://github.com/{repo}/archive/refs/tags/{tag}.zip")
 
     installer_name = ""
     installer_url = ""
@@ -94,6 +104,7 @@ def check_for_update(
         installer_name=installer_name,
         installer_url=installer_url,
         installer_size_bytes=installer_size,
+        source_zip_url=source_zip_url,
     )
 
 
@@ -102,24 +113,32 @@ def download_installer(
     progress_cb: Optional[Callable[[int, int], None]] = None,
     timeout: float = 30.0,
 ) -> Path:
-    """Stream the Windows Setup.exe into the system temp folder, reporting (downloaded, total)."""
-    if not info.installer_url:
-        raise RuntimeError("La release no incluye un instalador .exe para Windows.")
+    """Download either Setup.exe (frozen mode) or source ZIP (signed-Python mode)."""
+    use_source = not is_frozen_exe()
+    dl_url = info.source_zip_url if use_source else info.installer_url
+    if not dl_url:
+        raise RuntimeError("La release no contiene un paquete de descarga compatible.")
 
-    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", info.installer_name or f"PoE2PriceOverlay-Setup-v{info.latest_version}.exe")
+    ext = ".zip" if use_source else ".exe"
+    raw_name = (
+        f"PoE2PriceOverlay-src-v{info.latest_version}.zip"
+        if use_source
+        else (info.installer_name or f"PoE2PriceOverlay-Setup-v{info.latest_version}.exe")
+    )
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
     out_dir = Path(tempfile.gettempdir()) / "PoE2PriceOverlayUpdates"
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / safe_name
-    tmp_target = target.with_suffix(".exe.part")
+    tmp_target = target.with_suffix(ext + ".part")
 
     with requests.get(
-        info.installer_url,
+        dl_url,
         headers={"User-Agent": USER_AGENT},
         stream=True,
         timeout=timeout,
     ) as r:
         r.raise_for_status()
-        total = int(r.headers.get("Content-Length") or info.installer_size_bytes or 0)
+        total = int(r.headers.get("Content-Length") or (0 if use_source else info.installer_size_bytes) or 0)
         downloaded = 0
         with tmp_target.open("wb") as fh:
             for chunk in r.iter_content(chunk_size=131072):
@@ -130,7 +149,8 @@ def download_installer(
                 if progress_cb:
                     progress_cb(downloaded, total)
 
-    if tmp_target.stat().st_size < 1024 * 1024:
+    min_bytes = 20_000 if use_source else 1024 * 1024
+    if tmp_target.stat().st_size < min_bytes:
         tmp_target.unlink(missing_ok=True)
         raise RuntimeError("El archivo descargado está incompleto o corrupto.")
 
@@ -140,13 +160,51 @@ def download_installer(
     return target
 
 
-def launch_silent_installer(installer_path: Path) -> None:
-    """Launch Inno Setup in silent self-update mode so it replaces files and relaunches the app."""
+def apply_source_zip_update_and_relaunch(zip_path: Path) -> None:
+    """Extract updated src/ & assets/ into the app install folder and relaunch via signed Python."""
+    app_root = Path(__file__).resolve().parents[2]
+    staging = Path(tempfile.mkdtemp(prefix="poe2_upd_"))
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(staging)
+        subdirs = [p for p in staging.iterdir() if p.is_dir()]
+        extracted_root = subdirs[0] if len(subdirs) == 1 else staging
+
+        for folder in ("src", "assets"):
+            src_dir = extracted_root / folder
+            dst_dir = app_root / folder
+            if src_dir.exists():
+                shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+        for fname in ("launcher.py", "requirements.txt"):
+            sf = extracted_root / fname
+            if sf.exists():
+                shutil.copy2(sf, app_root / fname)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+    # Relaunch using the same signed Python interpreter
+    start_script = app_root / "start_overlay.pyw"
+    entry = start_script if start_script.exists() else (app_root / "launcher.py")
+    creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        [sys.executable, str(entry)],
+        cwd=str(app_root),
+        close_fds=True,
+        creationflags=creation_flags if os.name == "nt" else 0,
+    )
+
+
+def launch_silent_installer(package_path: Path) -> None:
+    """Apply downloaded update: silent Inno Setup for frozen EXE, or live source update for Python mode."""
+    if not is_frozen_exe() or package_path.suffix.lower() == ".zip":
+        apply_source_zip_update_and_relaunch(package_path)
+        return
+
     if sys.platform != "win32":
         raise RuntimeError("La auto-actualización con Setup.exe solo funciona en Windows.")
 
     args = [
-        str(installer_path),
+        str(package_path),
         "/SILENT",
         "/SP-",
         "/SUPPRESSMSGBOXES",

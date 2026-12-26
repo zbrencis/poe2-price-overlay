@@ -15,9 +15,19 @@ Overlay híbrido, ligero y **100% pasivo** (sin lectura de memoria del juego, co
 - **Soporte Stash Normal (`12×12`) y Stash Quad (`24×24`)** con valor total por pestaña.
 - **Historial de sesión (Loot Tracker)**: registra tus escaneos, calcula tu ritmo en `Ex/h`, muestra el mejor drop y permite exportar a CSV.
 
-## Instalación rápida en Windows (recomendado)
+## Instalación rápida en Windows 11 (compatible con Smart App Control — recomendado)
 
-1. Descarga **`PoE2PriceOverlay-Setup-v2.0.0.exe`** desde la pestaña **Releases** de este repositorio.
+Si Windows 11 tiene activado **Control inteligente de aplicaciones (Smart App Control)**, los `.exe` nuevos sin certificado de firma comercial son bloqueados con `Error 4551`. Este instalador usa el **Python oficial firmado por Python Software Foundation**, crea los accesos directos con icono y mantiene el **auto-actualizador en 1 clic** sin tocar tu seguridad de Windows.
+
+Abre **PowerShell** y pega este comando:
+
+```powershell
+irm https://raw.githubusercontent.com/zbrencis/poe2-price-overlay/main/install_windows.ps1 | iex
+```
+
+## Instalación con Setup.exe (si Smart App Control está desactivado)
+
+1. Descarga **`PoE2PriceOverlay-Setup-v2.1.0.exe`** desde la pestaña **Releases** de este repositorio.
 2. Ejecuta el instalador (instala en `%LOCALAPPDATA%\PoE2PriceOverlay` sin exigir permisos de administrador).
 3. Configura **Path of Exile 2** en modo **Ventana sin bordes** (*Windowed Fullscreen*).
 

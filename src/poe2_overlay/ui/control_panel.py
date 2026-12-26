@@ -941,7 +941,7 @@ class ControlPanelWindow(QMainWindow):
         if self._update_downloader is not None and self._update_downloader.isRunning():
             return
 
-        if not self._pending_update.installer_url:
+        if not self._pending_update.installer_url and not self._pending_update.source_zip_url:
             webbrowser.open(self._pending_update.release_url)
             return
 
