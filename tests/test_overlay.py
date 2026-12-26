@@ -683,12 +683,104 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     assert len(cfg.zones) == 4  # Ritual, Inventory, Stash 12x12, Stash Quad 24x24
     assert any(z.cols == 24 and z.rows == 24 for z in cfg.zones)
     assert cfg.highlight_best_pick is False
+    assert cfg.filter_hotkey == "f6"
+    assert cfg.reroll_guard_enabled is True
+    assert cfg.defer_tracker_enabled is True
     cfg.min_exalted_to_show = 5.0
     saved = cfg.save(path=tmp_path / "config.json")
     loaded = OverlayConfig.load(path=saved)
     assert loaded.min_exalted_to_show == 5.0
+    assert loaded.filter_hotkey == "f6"
+    assert loaded.reroll_guard_enabled is True
+    assert loaded.defer_tracker_enabled is True
     assert loaded.read_stack_sizes is True
     assert loaded.auto_detect_open_panels is True
+
+
+def test_defer_tracker_workflow(tmp_path: Path) -> None:
+    from poe2_overlay.defer_tracker import DeferTracker
+
+    tracker = DeferTracker(data_dir=tmp_path)
+    omen = DetectedItem(
+        zone_name="Ritual Favours",
+        col=0,
+        row=2,
+        grid_w=1,
+        grid_h=1,
+        screen_x=100,
+        screen_y=200,
+        screen_w=55,
+        screen_h=55,
+        entry=PriceEntry(
+            item_id="sinistral-erasure",
+            name="Omen of Sinistral Erasure",
+            category="Ritual",
+            exalted_value=1900.0,
+            divine_value=5.4,
+        ),
+        confidence=0.71,
+        dimmed=True,
+    )
+    cheap = DetectedItem(
+        zone_name="Ritual Favours",
+        col=1,
+        row=0,
+        grid_w=2,
+        grid_h=2,
+        screen_x=160,
+        screen_y=100,
+        screen_w=110,
+        screen_h=110,
+        entry=PriceEntry(
+            item_id="crown-thorns",
+            name="Crown of Thorns",
+            category="UniqueArmours",
+            exalted_value=0.3,
+            divine_value=0.001,
+        ),
+        confidence=0.78,
+    )
+
+    # Altar 1: spots 5.4 Div Omen -> tracked, not returned yet, not pending-other since it's here
+    pending1, returned1 = tracker.observe_ritual_scan([omen, cheap])
+    assert pending1 == []
+    assert returned1 == []
+    assert len(tracker.pending_items()) == 1
+    assert tracker.pending_items()[0].times_seen == 1
+
+    # Re-scanning identical Altar 1 does NOT bump times_seen
+    tracker.observe_ritual_scan([omen, cheap])
+    assert tracker.pending_items()[0].times_seen == 1
+
+    # Altar 2 (reroll without the Omen): Omen shows in pending_other so player knows it's deferred!
+    pending2, returned2 = tracker.observe_ritual_scan([cheap])
+    assert [p.name for p in pending2] == ["Omen of Sinistral Erasure"]
+    assert returned2 == []
+
+    # Altar 3 (Omen reappears in a new altar layout!): detected in returned!
+    omen_moved = DetectedItem(
+        zone_name="Ritual Favours",
+        col=3,
+        row=1,
+        grid_w=1,
+        grid_h=1,
+        screen_x=280,
+        screen_y=155,
+        screen_w=55,
+        screen_h=55,
+        entry=omen.entry,
+        confidence=0.74,
+    )
+    pending3, returned3 = tracker.observe_ritual_scan([omen_moved])
+    assert pending3 == []
+    assert [r.name for r in returned3] == ["Omen of Sinistral Erasure"]
+    assert returned3[0].times_seen == 2
+
+    # Persists across reload & mark_bought clears it from pending
+    reloaded = DeferTracker(data_dir=tmp_path)
+    assert len(reloaded.pending_items()) == 1
+    assert reloaded.mark_bought("Omen of Sinistral Erasure") is True
+    assert reloaded.pending_items() == []
 
 
 def test_scanner_edge_and_border_leak_guards() -> None:

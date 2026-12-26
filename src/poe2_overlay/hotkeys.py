@@ -91,31 +91,46 @@ class GlobalHotkeyManager:
         on_scan_release: Callable[[], None],
         on_hover_press: Callable[[], None],
         on_clear_press: Callable[[], None],
+        filter_key: str = "",
+        on_filter_press: Optional[Callable[[], None]] = None,
     ) -> None:
         self.scan_key = scan_key.lower()
         self.hover_key = hover_key.lower()
         self.clear_key = clear_key.lower()
+        self.filter_key = filter_key.lower()
         self.hold_to_show = hold_to_show
         self.on_scan_press = on_scan_press
         self.on_scan_release = on_scan_release
         self.on_hover_press = on_hover_press
         self.on_clear_press = on_clear_press
+        self.on_filter_press = on_filter_press
         self._listener = None
         self._scan_down = False
         self._hover_down = False
+        self._filter_down = False
         self._pressed_mods: set[str] = set()
         self._scan_spec = parse_hotkey_spec(self.scan_key)
         self._hover_spec = parse_hotkey_spec(self.hover_key)
         self._clear_spec = parse_hotkey_spec(self.clear_key)
+        self._filter_spec = parse_hotkey_spec(self.filter_key)
 
-    def update_keys(self, scan_key: str, hover_key: str, clear_key: str, hold_to_show: bool) -> None:
+    def update_keys(
+        self,
+        scan_key: str,
+        hover_key: str,
+        clear_key: str,
+        hold_to_show: bool,
+        filter_key: str = "",
+    ) -> None:
         self.scan_key = scan_key.lower()
         self.hover_key = hover_key.lower()
         self.clear_key = clear_key.lower()
+        self.filter_key = filter_key.lower()
         self.hold_to_show = hold_to_show
         self._scan_spec = parse_hotkey_spec(self.scan_key)
         self._hover_spec = parse_hotkey_spec(self.hover_key)
         self._clear_spec = parse_hotkey_spec(self.clear_key)
+        self._filter_spec = parse_hotkey_spec(self.filter_key)
 
     def _matches(self, k: str, spec: tuple[frozenset[str], str]) -> bool:
         req_mods, main = spec
@@ -141,6 +156,13 @@ class GlobalHotkeyManager:
                         self.on_scan_press()
                     except Exception as exc:
                         logger.exception("on_scan_press failed: %s", exc)
+            elif self.on_filter_press is not None and self._matches(k, self._filter_spec):
+                if not self._filter_down:
+                    self._filter_down = True
+                    try:
+                        self.on_filter_press()
+                    except Exception as exc:
+                        logger.exception("on_filter_press failed: %s", exc)
             elif not is_native_ctrl_c(self.hover_key) and self._matches(k, self._hover_spec):
                 if not self._hover_down:
                     self._hover_down = True
@@ -166,6 +188,8 @@ class GlobalHotkeyManager:
                         self.on_scan_release()
                     except Exception as exc:
                         logger.exception("on_scan_release failed: %s", exc)
+            elif k == self._filter_spec[1]:
+                self._filter_down = False
             elif k == self._hover_spec[1]:
                 self._hover_down = False
 

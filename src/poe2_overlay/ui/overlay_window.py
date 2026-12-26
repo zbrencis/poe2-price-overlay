@@ -97,6 +97,13 @@ class PriceOverlayWindow(QWidget):
 
         self._zones: list[ScanZone] = []
         self._detections: list[DetectedItem] = []
+        self._reroll_guard_item: Optional[DetectedItem] = None
+        self._defer_pending: list = []
+        self._defer_returned: list = []
+        self._filter_label: str = ""
+        self._hidden_count: int = 0
+        self._ritual_header_bottom_y: int = 0
+        self._pulse_phase: int = 0
         self._hover_result: Optional[ClipboardPriceResult] = None
         self._status_toast: str = ""
         self._jackpot_banner: str = ""
@@ -129,6 +136,9 @@ class PriceOverlayWindow(QWidget):
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.timeout.connect(self.clear_hover_result)
+
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.timeout.connect(self._on_pulse_tick)
 
     def _sync_screen_geometry(self) -> None:
         screen = QApplication.primaryScreen()
@@ -188,16 +198,43 @@ class PriceOverlayWindow(QWidget):
         self.badge_scale = max(0.85, min(1.65, float(badge_scale)))
         self.update()
 
-    def set_scan_results(self, zones: list[ScanZone], detections: list[DetectedItem]) -> None:
+    def set_scan_results(
+        self,
+        zones: list[ScanZone],
+        detections: list[DetectedItem],
+        reroll_guard_item: Optional[DetectedItem] = None,
+        defer_pending: Optional[list] = None,
+        defer_returned: Optional[list] = None,
+        filter_label: str = "",
+        hidden_count: int = 0,
+    ) -> None:
         self._sync_screen_geometry()
         self._zones = list(zones)
         self._detections = list(detections)
+        self._reroll_guard_item = reroll_guard_item
+        self._defer_pending = list(defer_pending) if defer_pending else []
+        self._defer_returned = list(defer_returned) if defer_returned else []
+        self._filter_label = filter_label
+        self._hidden_count = max(0, int(hidden_count))
         self._visible_badges = True
         self._status_toast = ""
         self._toast_timer.stop()
+        if self._reroll_guard_item is not None:
+            if not self._pulse_timer.isActive():
+                self._pulse_phase = 0
+                self._pulse_timer.start(340)
+        else:
+            self._pulse_timer.stop()
         if not self.isVisible():
             self.show()
         self.raise_()
+        self.update()
+
+    def _on_pulse_tick(self) -> None:
+        if not self._visible_badges or self._reroll_guard_item is None:
+            self._pulse_timer.stop()
+            return
+        self._pulse_phase = (self._pulse_phase + 1) % 2
         self.update()
 
     def set_hover_result(self, result: ClipboardPriceResult, auto_hide_ms: int = 9000) -> None:
@@ -244,15 +281,27 @@ class PriceOverlayWindow(QWidget):
     def clear_scan_results(self) -> None:
         self._zones = []
         self._detections = []
+        self._reroll_guard_item = None
+        self._defer_pending = []
+        self._defer_returned = []
+        self._filter_label = ""
+        self._hidden_count = 0
         self._visible_badges = False
+        self._pulse_timer.stop()
         self.update()
 
     def clear_all(self) -> None:
         self._zones = []
         self._detections = []
+        self._reroll_guard_item = None
+        self._defer_pending = []
+        self._defer_returned = []
+        self._filter_label = ""
+        self._hidden_count = 0
         self._hover_result = None
         self._jackpot_banner = ""
         self._visible_badges = False
+        self._pulse_timer.stop()
         self.update()
 
     @property
@@ -266,10 +315,14 @@ class PriceOverlayWindow(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         if self._visible_badges:
+            self._ritual_header_bottom_y = 0
             if self.show_zone_totals:
                 self._draw_zone_headers(painter)
+            self._draw_defer_reminder(painter)
             for det in self._detections:
                 self._draw_item_badge(painter, det)
+            if self._reroll_guard_item is not None:
+                self._draw_reroll_guard(painter)
 
         if self._hover_result is not None:
             self._draw_hover_card(painter, self._hover_result)
@@ -321,16 +374,22 @@ class PriceOverlayWindow(QWidget):
         painter.setPen(QColor(color_hex))
         painter.drawText(rect, align, text)
 
+    def _ritual_zone(self) -> Optional[ScanZone]:
+        for z in self._zones:
+            if z.zone_type == "ritual":
+                return z
+        return None
+
     def _draw_zone_headers(self, painter: QPainter) -> None:
         by_zone: dict[str, list[DetectedItem]] = {}
         for d in self._detections:
             by_zone.setdefault(d.zone_name, []).append(d)
 
-        hdr_pt = max(9, int(round(9.5 * self.badge_scale)))
+        hdr_pt = max(9, int(round(9.2 * self.badge_scale)))
         font = QFont("Segoe UI", hdr_pt, QFont.Weight.ExtraBold)
         painter.setFont(font)
         fm = QFontMetrics(font)
-        icon_sz = max(16, int(round(17 * self.badge_scale)))
+        icon_sz = max(15, int(round(16 * self.badge_scale)))
 
         for zone in self._zones:
             items = by_zone.get(zone.name, [])
@@ -341,11 +400,30 @@ class PriceOverlayWindow(QWidget):
                 if items
                 else ("0", "exalted", "low")
             )
-            prefix = f"{zone.name} · {len(items)} ítems · Total: {amt_str}"
+            if zone.zone_type == "ritual":
+                shown_n = len(items)
+                total_n = shown_n + max(0, self._hidden_count)
+                cnt_txt = f"{shown_n}/{total_n} ítems" if self._hidden_count > 0 else f"{shown_n} ítems"
+                flt_txt = f" · {self._filter_label}" if self._filter_label else ""
+                prefix = f"Ritual · {cnt_txt}{flt_txt} · Total: {amt_str}"
+            else:
+                prefix = f"{zone.name} · {len(items)} ítems · Total: {amt_str}"
+
             tw = fm.horizontalAdvance(prefix) + icon_sz + 26
-            th = max(fm.height(), icon_sz) + 10
-            rx = self._to_logical(zone.x) - self.x()
-            ry = max(6, self._to_logical(zone.y) - self.y() - th - 6)
+            th = max(fm.height(), icon_sz) + 8
+            zx = self._to_logical(zone.x) - self.x()
+            zy = self._to_logical(zone.y) - self.y()
+            zw = self._to_logical(zone.width)
+            zh = self._to_logical(zone.height)
+
+            if zone.zone_type == "ritual":
+                # Dock cleanly inside the empty dark wooden tray directly beneath the Ritual grid
+                rx = int(zx + (zw - tw) / 2)
+                ry = int(zy + zh + max(8, int(zh * 0.022)))
+                self._ritual_header_bottom_y = ry + th
+            else:
+                rx = zx
+                ry = max(6, zy - th - 6)
 
             self._fill_gradient_pill(
                 painter,
@@ -354,7 +432,7 @@ class PriceOverlayWindow(QWidget):
                 "#1C263E",
                 "#0B101C",
                 "#EAB308",
-                1.8,
+                1.6,
                 int(248 * self.badge_opacity),
             )
 
@@ -370,6 +448,197 @@ class PriceOverlayWindow(QWidget):
 
             orb = self.icon_cache.get_pixmap(cur_key, icon_sz)
             painter.drawPixmap(tx + text_w + 6, ry + (th - icon_sz) // 2, orb)
+
+    def _draw_defer_reminder(self, painter: QPainter) -> None:
+        rz = self._ritual_zone()
+        if rz is None or (not self._defer_returned and not self._defer_pending):
+            return
+
+        zx = self._to_logical(rz.x) - self.x()
+        zy = self._to_logical(rz.y) - self.y()
+        zw = self._to_logical(rz.width)
+        zh = self._to_logical(rz.height)
+
+        pt = max(8, int(round(8.5 * self.badge_scale)))
+        font = QFont("Segoe UI", pt, QFont.Weight.Bold)
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        icon_sz = max(14, int(round(15 * self.badge_scale)))
+
+        if self._defer_returned:
+            item = self._defer_returned[0]
+            amt, cur_key, _ = format_price_parts(
+                item.exalted_value, item.divine_value, self.display_unit, self.divine_per_mirror, round_whole=True
+            )
+            extra = f" (+{len(self._defer_returned) - 1})" if len(self._defer_returned) > 1 else ""
+            txt = f"✓ ¡DEFER EN ALTAR! {item.name}{extra} · {amt}"
+            bg_top, bg_bot, border_hex, text_hex = ("#065F46", "#022C22", "#34D399", "#ECFDF5")
+        else:
+            item = self._defer_pending[0]
+            amt, cur_key, _ = format_price_parts(
+                item.exalted_value, item.divine_value, self.display_unit, self.divine_per_mirror, round_whole=True
+            )
+            extra = f" (+{len(self._defer_pending) - 1} más)" if len(self._defer_pending) > 1 else ""
+            txt = f"⏳ Defer pendientes: {item.name} · {amt}"
+            bg_top, bg_bot, border_hex, text_hex = ("#292524", "#0C0A09", "#F59E0B", "#FDE68A")
+            if extra:
+                txt_suffix = extra
+            else:
+                txt_suffix = ""
+
+        if self._defer_returned:
+            txt_suffix = ""
+
+        tw_main = fm.horizontalAdvance(txt)
+        tw_suf = fm.horizontalAdvance(txt_suffix) if txt_suffix else 0
+        tw = tw_main + icon_sz + tw_suf + 28
+        th = max(fm.height(), icon_sz) + 6
+        rx = int(zx + (zw - tw) / 2)
+        base_y = self._ritual_header_bottom_y + 4 if self._ritual_header_bottom_y > 0 else int(zy + zh + int(zh * 0.085))
+        ry = base_y
+
+        self._fill_gradient_pill(
+            painter,
+            QRectF(rx, ry, tw, th),
+            5.5,
+            bg_top,
+            bg_bot,
+            border_hex,
+            1.6,
+            int(246 * self.badge_opacity),
+        )
+        tx = rx + 11
+        self._draw_shadowed_text(
+            painter,
+            QRect(tx, ry, tw_main + 4, th),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            txt,
+            text_hex,
+        )
+        orb = self.icon_cache.get_pixmap(cur_key, icon_sz)
+        orb_x = tx + tw_main + 5
+        painter.drawPixmap(orb_x, ry + (th - icon_sz) // 2, orb)
+        if txt_suffix:
+            self._draw_shadowed_text(
+                painter,
+                QRect(orb_x + icon_sz + 4, ry, tw_suf + 4, th),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                txt_suffix,
+                "#CBD5E1",
+            )
+
+    def _draw_reroll_guard(self, painter: QPainter) -> None:
+        """Draw pulsing anti-Reroll warning directly over the Reroll dice button + Defer highlight when a jackpot is present."""
+        item = self._reroll_guard_item
+        rz = self._ritual_zone()
+        if item is None or rz is None:
+            return
+
+        zx = self._to_logical(rz.x) - self.x()
+        zy = self._to_logical(rz.y) - self.y()
+        zw = self._to_logical(rz.width)
+        zh = self._to_logical(rz.height)
+
+        pulse_bright = (self._pulse_phase % 2) == 0
+
+        # 1. Exact Reroll dice button rectangle (measured on 16:9 PoE 2 Ritual UI)
+        rr_x = zx + zw * 0.078
+        rr_y = zy - zh * 0.155
+        rr_w = zw * 0.108
+        rr_h = zh * 0.140
+        rr_rect = QRectF(rr_x, rr_y, rr_w, rr_h)
+
+        # Translucent crimson warning overlay + pulsing thick frame + diagonal caution slash
+        fill_col = QColor("#DC2626")
+        fill_col.setAlpha(105 if pulse_bright else 55)
+        path = QPainterPath()
+        path.addRoundedRect(rr_rect, 6.0, 6.0)
+        painter.fillPath(path, fill_col)
+
+        glow_col = QColor("#EF4444" if pulse_bright else "#FBBF24")
+        glow_col.setAlpha(165 if pulse_bright else 110)
+        painter.setPen(QPen(glow_col, 6.0))
+        painter.drawRoundedRect(rr_rect, 6.0, 6.0)
+
+        border_col = QColor("#FEF08A" if pulse_bright else "#EF4444")
+        painter.setPen(QPen(border_col, 2.6))
+        painter.drawRoundedRect(rr_rect, 6.0, 6.0)
+
+        # Bold micro-badge right across the bottom of the Reroll button
+        tag_font = QFont("Segoe UI", max(8, int(round(8.2 * self.badge_scale))), QFont.Weight.ExtraBold)
+        painter.setFont(tag_font)
+        tfm = QFontMetrics(tag_font)
+        no_txt = "⚠ NO REROLL"
+        nw = tfm.horizontalAdvance(no_txt) + 12
+        nh = tfm.height() + 4
+        nx = int(rr_x + (rr_w - nw) / 2)
+        ny = int(rr_y + rr_h - nh + 4)
+        self._fill_gradient_pill(
+            painter,
+            QRectF(nx, ny, nw, nh),
+            4.5,
+            "#B91C1C" if pulse_bright else "#7F1D1D",
+            "#450A0A",
+            "#FBBF24" if pulse_bright else "#F87171",
+            1.8,
+            252,
+        )
+        self._draw_shadowed_text(painter, QRect(nx, ny, nw, nh), Qt.AlignmentFlag.AlignCenter, no_txt, "#FEF08A")
+
+        # 2. Highlight the Defer hourglass button on the right as the safe action!
+        df_x = zx + zw * 0.820
+        df_y = zy - zh * 0.155
+        df_w = zw * 0.108
+        df_h = zh * 0.140
+        df_rect = QRectF(df_x, df_y, df_w, df_h)
+        df_glow = QColor("#10B981")
+        df_glow.setAlpha(130 if pulse_bright else 75)
+        painter.setPen(QPen(df_glow, 4.5))
+        painter.drawRoundedRect(df_rect, 6.0, 6.0)
+        painter.setPen(QPen(QColor("#34D399"), 2.2))
+        painter.drawRoundedRect(df_rect, 6.0, 6.0)
+
+        df_txt = "DEFER ✓"
+        dw = tfm.horizontalAdvance(df_txt) + 12
+        dx = int(df_x + (df_w - dw) / 2)
+        dy = int(df_y + df_h - nh + 4)
+        self._fill_gradient_pill(painter, QRectF(dx, dy, dw, nh), 4.5, "#065F46", "#022C22", "#34D399", 1.5, 248)
+        self._draw_shadowed_text(painter, QRect(dx, dy, dw, nh), Qt.AlignmentFlag.AlignCenter, df_txt, "#ECFDF5")
+
+        # 3. Compact high-contrast reminder pill neatly docked directly above the Reroll/Tribute row
+        amt_str, cur_key, _ = format_price_parts(
+            item.total_exalted, item.total_divine, self.display_unit, self.divine_per_mirror, round_whole=True
+        )
+        warn_font = QFont("Segoe UI", max(9, int(round(9.5 * self.badge_scale))), QFont.Weight.ExtraBold)
+        painter.setFont(warn_font)
+        wfm = QFontMetrics(warn_font)
+        w_icon = max(16, int(round(17 * self.badge_scale)))
+        warn_txt = f"⚠ ¡NO REROLL! · {item.entry.name} · {amt_str}"
+        ww = wfm.horizontalAdvance(warn_txt) + w_icon + 26
+        wh = max(wfm.height(), w_icon) + 8
+        wx = int(zx + (zw - ww) / 2)
+        wy = max(6, int(zy - zh * 0.255) - wh // 2)
+        self._fill_gradient_pill(
+            painter,
+            QRectF(wx, wy, ww, wh),
+            6.5,
+            "#991B1B" if pulse_bright else "#7F1D1D",
+            "#450A0A",
+            "#FBBF24",
+            2.0,
+            250,
+        )
+        wtx = wx + 11
+        wtxt_w = wfm.horizontalAdvance(warn_txt)
+        self._draw_shadowed_text(
+            painter,
+            QRect(wtx, wy, wtxt_w + 4, wh),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            warn_txt,
+            "#FEF08A",
+        )
+        orb = self.icon_cache.get_pixmap(cur_key, w_icon)
+        painter.drawPixmap(wtx + wtxt_w + 6, wy + (wh - w_icon) // 2, orb)
 
     def _draw_item_badge(self, painter: QPainter, det: DetectedItem) -> None:
         amt_str, cur_key, tier = format_price_parts(

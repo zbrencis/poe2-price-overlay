@@ -25,10 +25,11 @@ class OverlayConfig:
     price_source: str = "poe.ninja"  # "poe.ninja" (with poe2scout fallback) | "poe2scout"
     display_unit: str = "auto"  # "auto" | "exalted" | "divine"
     scan_hotkey: str = "f7"  # Hold or toggle to scan Ritual Favours
+    filter_hotkey: str = "f6"  # Cycle Ritual quick-filter (All / >=5 Ex / >=20 Ex / >=1 Div)
     hover_hotkey: str = ""  # Empty = disabled (no conflict with PoE Overlay II / Exiled Exchange 2)
     clear_hotkey: str = "escape"
     hold_to_show: bool = False  # False = toggle on press; True = show while held
-    min_exalted_to_show: float = 0.0
+    min_exalted_to_show: float = 0.0  # -1.0 means ">= 1 Divine" dynamic preset
     match_threshold: float = 0.68
     show_item_names: bool = True
     show_zone_totals: bool = True
@@ -41,6 +42,9 @@ class OverlayConfig:
     auto_detect_open_panels: bool = True
     auto_scan_ritual_open: bool = True
     auto_scan_ritual_reroll: bool = True
+    reroll_guard_enabled: bool = True
+    defer_tracker_enabled: bool = True
+    defer_min_exalted: float = 50.0
     read_stack_sizes: bool = True
     live_trade_for_rares: bool = False
     interactive_price_check: bool = False
@@ -109,6 +113,7 @@ class OverlayConfig:
             "price_source": self.price_source,
             "display_unit": self.display_unit,
             "scan_hotkey": self.scan_hotkey,
+            "filter_hotkey": self.filter_hotkey,
             "hover_hotkey": self.hover_hotkey,
             "clear_hotkey": self.clear_hotkey,
             "hold_to_show": self.hold_to_show,
@@ -124,6 +129,9 @@ class OverlayConfig:
             "auto_detect_open_panels": self.auto_detect_open_panels,
             "auto_scan_ritual_open": self.auto_scan_ritual_open,
             "auto_scan_ritual_reroll": self.auto_scan_ritual_reroll,
+            "reroll_guard_enabled": self.reroll_guard_enabled,
+            "defer_tracker_enabled": self.defer_tracker_enabled,
+            "defer_min_exalted": self.defer_min_exalted,
             "read_stack_sizes": self.read_stack_sizes,
             "live_trade_for_rares": self.live_trade_for_rares,
             "interactive_price_check": self.interactive_price_check,
@@ -166,6 +174,7 @@ class OverlayConfig:
             price_source=str(data.get("price_source", cls.price_source)),
             display_unit=str(data.get("display_unit", cls.display_unit)),
             scan_hotkey=str(data.get("scan_hotkey", cls.scan_hotkey)),
+            filter_hotkey=str(data.get("filter_hotkey", cls.filter_hotkey)),
             hover_hotkey=hover_hk,
             clear_hotkey=str(data.get("clear_hotkey", cls.clear_hotkey)),
             hold_to_show=bool(data.get("hold_to_show", cls.hold_to_show)),
@@ -181,6 +190,9 @@ class OverlayConfig:
             auto_detect_open_panels=bool(data.get("auto_detect_open_panels", cls.auto_detect_open_panels)),
             auto_scan_ritual_open=auto_open,
             auto_scan_ritual_reroll=bool(data.get("auto_scan_ritual_reroll", cls.auto_scan_ritual_reroll)),
+            reroll_guard_enabled=bool(data.get("reroll_guard_enabled", cls.reroll_guard_enabled)),
+            defer_tracker_enabled=bool(data.get("defer_tracker_enabled", cls.defer_tracker_enabled)),
+            defer_min_exalted=float(data.get("defer_min_exalted", cls.defer_min_exalted)),
             read_stack_sizes=bool(data.get("read_stack_sizes", cls.read_stack_sizes)),
             live_trade_for_rares=bool(data.get("live_trade_for_rares", cls.live_trade_for_rares)),
             interactive_price_check=bool(data.get("interactive_price_check", cls.interactive_price_check)),

@@ -39,6 +39,7 @@ from .. import __version__
 from ..alerts import find_divine_jackpots, play_divine_chime
 from ..clipboard_parser import parse_poe2_clipboard, price_clipboard_item
 from ..config import OverlayConfig
+from ..defer_tracker import DeferredItem, DeferTracker
 from ..grid_detector import compute_zone_signature, is_panel_open, refine_zone_grid
 from ..hotkeys import GlobalHotkeyManager, SENTINEL_TEXT, is_native_ctrl_c, trigger_copy_and_read_clipboard
 from ..models import ClipboardPriceResult, DetectedItem, ScanZone, format_price, format_price_parts
@@ -362,6 +363,7 @@ class ControlPanelWindow(QMainWindow):
 
     _sig_scan_press = pyqtSignal()
     _sig_scan_release = pyqtSignal()
+    _sig_filter_press = pyqtSignal()
     _sig_hover_press = pyqtSignal()
     _sig_clear_press = pyqtSignal()
 
@@ -371,12 +373,17 @@ class ControlPanelWindow(QMainWindow):
         self.client = PricingClient()
         self.trade_client = PoE2TradeClient()
         self.tracker = SessionLootTracker()
+        self.defer_tracker = DeferTracker()
         self.catalog: Optional[PriceCatalog] = None
         self.scanner: Optional[GridItemScanner] = None
         self._loader: Optional[_PriceLoaderThread] = None
         self._scan_req_id: int = 0
         self._scan_threads: list[_GridScanThread] = []
         self._scan_in_progress: bool = False
+        self._last_scan_zones: list[ScanZone] = []
+        self._last_scan_raw_detections: list[DetectedItem] = []
+        self._last_defer_pending: list[DeferredItem] = []
+        self._last_defer_returned: list[DeferredItem] = []
         self._hover_req_id: int = 0
         self._hover_threads: list[_HoverPriceThread] = []
         self._update_checker: Optional[_UpdateCheckThread] = None
@@ -473,7 +480,7 @@ class ControlPanelWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_general_tab(), "Ritual y Atajos")
         self.tabs.addTab(self._build_zones_tab(), "Zonas y Calibración")
-        self.tabs.addTab(self._build_session_tab(), "Historial de Sesión")
+        self.tabs.addTab(self._build_session_tab(), "Defer y Sesión")
         layout.addWidget(self.tabs)
 
         foot = QHBoxLayout()
@@ -495,7 +502,7 @@ class ControlPanelWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
 
-        econ_box = QGroupBox("Economía en vivo")
+        econ_box = QGroupBox("Economía y Filtro Rápido")
         econ_form = QFormLayout(econ_box)
 
         self.league_combo = QComboBox()
@@ -519,13 +526,24 @@ class ControlPanelWindow(QMainWindow):
         self.unit_combo.currentIndexChanged.connect(self._on_settings_changed)
         econ_form.addRow("Moneda:", self.unit_combo)
 
+        self.quick_filter_combo = QComboBox()
+        self.quick_filter_combo.addItem("Todo (≥ 0 Ex)", 0.0)
+        self.quick_filter_combo.addItem("Apagar basura (≥ 5 Ex)", 5.0)
+        self.quick_filter_combo.addItem("Solo buenos (≥ 20 Ex)", 20.0)
+        self.quick_filter_combo.addItem("Solo muy buenos (≥ 50 Ex)", 50.0)
+        self.quick_filter_combo.addItem("Solo Divines (≥ 1 Div)", -1.0)
+        self.quick_filter_combo.addItem("Personalizado (Ex)", None)
+        self.quick_filter_combo.currentIndexChanged.connect(self._on_quick_filter_changed)
+        econ_form.addRow("Filtro rápido (F6):", self.quick_filter_combo)
+
         self.min_ex_spin = QDoubleSpinBox()
         self.min_ex_spin.setRange(0.0, 10000.0)
         self.min_ex_spin.setSingleStep(1.0)
         self.min_ex_spin.setSuffix(" ex")
-        self.min_ex_spin.setValue(self.config.min_exalted_to_show)
+        self.min_ex_spin.setValue(max(0.0, self.config.min_exalted_to_show))
         self.min_ex_spin.valueChanged.connect(self._on_settings_changed)
         econ_form.addRow("Precio mínimo:", self.min_ex_spin)
+        self._sync_filter_controls()
 
         self.badge_scale_combo = QComboBox()
         self.badge_scale_combo.addItem("Normal (compacto)", 1.0)
@@ -552,6 +570,11 @@ class ControlPanelWindow(QMainWindow):
         self.scan_key_edit.editingFinished.connect(self._on_hotkeys_changed)
         hk_form.addRow("Escanear / ocultar Ritual:", self.scan_key_edit)
 
+        self.filter_key_edit = QLineEdit(self.config.filter_hotkey)
+        self.filter_key_edit.setPlaceholderText("f6 (cambia Todo / ≥5 Ex / ≥20 Ex / ≥1 Div)")
+        self.filter_key_edit.editingFinished.connect(self._on_hotkeys_changed)
+        hk_form.addRow("Filtro rápido (ciclar):", self.filter_key_edit)
+
         self.hover_key_edit = QLineEdit(self.config.hover_hotkey)
         self.hover_key_edit.setPlaceholderText("Vacío = desactivado (sin conflicto con otros overlays)")
         self.hover_key_edit.editingFinished.connect(self._on_hotkeys_changed)
@@ -566,6 +589,16 @@ class ControlPanelWindow(QMainWindow):
         self.ritual_reroll_cb.setChecked(self.config.auto_scan_ritual_reroll)
         self.ritual_reroll_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.ritual_reroll_cb)
+
+        self.reroll_guard_cb = QCheckBox("Protección anti-Reroll (⚠ NO REROLL + DEFER ✓ en ítems ≥ 1 Divine)")
+        self.reroll_guard_cb.setChecked(self.config.reroll_guard_enabled)
+        self.reroll_guard_cb.stateChanged.connect(self._on_settings_changed)
+        hk_form.addRow(self.reroll_guard_cb)
+
+        self.defer_tracker_cb = QCheckBox("Recordatorio automático de ítems diferidos (Defer Tracker)")
+        self.defer_tracker_cb.setChecked(self.config.defer_tracker_enabled)
+        self.defer_tracker_cb.stateChanged.connect(self._on_settings_changed)
+        hk_form.addRow(self.defer_tracker_cb)
 
         self.divine_alert_cb = QCheckBox("Sonido suave de alerta cuando aparece un ítem ≥ 1 Divine")
         self.divine_alert_cb.setChecked(self.config.divine_alert_sound)
@@ -650,6 +683,22 @@ class ControlPanelWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
 
+        defer_box = QGroupBox("Recordatorio de Ítems Diferidos (Defer Tracker)")
+        dlay = QVBoxLayout(defer_box)
+        self.defer_list = QListWidget()
+        self.defer_list.setMaximumHeight(125)
+        dlay.addWidget(self.defer_list)
+        drow = QHBoxLayout()
+        bought_btn = QPushButton("Marcar comprado ✓")
+        bought_btn.clicked.connect(self._mark_selected_defer_bought)
+        drow.addWidget(bought_btn)
+        clr_defer_btn = QPushButton("Limpiar pendientes")
+        clr_defer_btn.clicked.connect(self._clear_pending_defers)
+        drow.addWidget(clr_defer_btn)
+        dlay.addLayout(drow)
+        lay.addWidget(defer_box)
+        self._refresh_defer_ui()
+
         self.session_stats_label = QLabel("Escaneos: 0 · Total visto: 0 ex · Ritmo: 0 ex/h · Mejor: —")
         self.session_stats_label.setObjectName("statusLabel")
         self.session_stats_label.setWordWrap(True)
@@ -707,6 +756,7 @@ class ControlPanelWindow(QMainWindow):
     def _connect_hotkey_signals(self) -> None:
         self._sig_scan_press.connect(self._handle_scan_press)
         self._sig_scan_release.connect(self._handle_scan_release)
+        self._sig_filter_press.connect(self._handle_filter_cycle)
         self._sig_hover_press.connect(self._handle_hover_press)
         self._sig_clear_press.connect(self._handle_clear_press)
 
@@ -732,11 +782,53 @@ class ControlPanelWindow(QMainWindow):
             on_scan_release=self._sig_scan_release.emit,
             on_hover_press=self._sig_hover_press.emit,
             on_clear_press=self._sig_clear_press.emit,
+            filter_key=self.config.filter_hotkey,
+            on_filter_press=self._sig_filter_press.emit,
         )
         try:
             self.hotkeys.start()
         except Exception as exc:
             self.status_label.setText(f"Aviso: no se pudieron registrar atajos globales ({exc})")
+
+    def _sync_filter_controls(self) -> None:
+        val = float(self.config.min_exalted_to_show)
+        self.quick_filter_combo.blockSignals(True)
+        matched = -1
+        for i in range(self.quick_filter_combo.count()):
+            data = self.quick_filter_combo.itemData(i)
+            if data is not None and abs(float(data) - val) < 0.25:
+                matched = i
+                break
+        if matched >= 0:
+            self.quick_filter_combo.setCurrentIndex(matched)
+        else:
+            # Custom numeric spinbox value
+            self.quick_filter_combo.setCurrentIndex(self.quick_filter_combo.count() - 1)
+        self.quick_filter_combo.blockSignals(False)
+
+        self.min_ex_spin.blockSignals(True)
+        if val >= 0.0:
+            self.min_ex_spin.setValue(val)
+        self.min_ex_spin.setEnabled(val >= 0.0)
+        self.min_ex_spin.blockSignals(False)
+
+    def _on_quick_filter_changed(self) -> None:
+        data = self.quick_filter_combo.currentData()
+        if data is None:
+            # Custom mode selected -> enable spinbox
+            self.min_ex_spin.setEnabled(True)
+            self.config.min_exalted_to_show = float(self.min_ex_spin.value())
+        else:
+            val = float(data)
+            self.config.min_exalted_to_show = val
+            self.min_ex_spin.blockSignals(True)
+            if val >= 0.0:
+                self.min_ex_spin.setValue(val)
+            self.min_ex_spin.setEnabled(val >= 0.0)
+            self.min_ex_spin.blockSignals(False)
+        self.config.save()
+        if self.overlay.has_scan_results and self._last_scan_zones:
+            self._apply_scan_display()
 
     def _on_settings_changed(self) -> None:
         new_league = self.league_combo.currentText()
@@ -746,11 +838,15 @@ class ControlPanelWindow(QMainWindow):
         self.config.league = new_league
         self.config.price_source = new_source
         self.config.display_unit = str(self.unit_combo.currentData() or "auto")
-        self.config.min_exalted_to_show = float(self.min_ex_spin.value())
+        if self.min_ex_spin.isEnabled():
+            self.config.min_exalted_to_show = float(self.min_ex_spin.value())
+            self._sync_filter_controls()
         self.config.badge_scale = float(self.badge_scale_combo.currentData() or 1.22)
         self.config.auto_detect_open_panels = self.auto_panel_cb.isChecked()
         self.config.auto_scan_ritual_open = self.ritual_open_cb.isChecked()
         self.config.auto_scan_ritual_reroll = self.ritual_reroll_cb.isChecked()
+        self.config.reroll_guard_enabled = self.reroll_guard_cb.isChecked()
+        self.config.defer_tracker_enabled = self.defer_tracker_cb.isChecked()
         self.config.read_stack_sizes = self.stacks_cb.isChecked()
         self.config.divine_alert_sound = self.divine_alert_cb.isChecked()
         self.config.highlight_best_pick = False
@@ -764,6 +860,8 @@ class ControlPanelWindow(QMainWindow):
             badge_opacity=self.config.badge_opacity,
             badge_scale=self.config.badge_scale,
         )
+        if self.overlay.has_scan_results and self._last_scan_zones:
+            self._apply_scan_display()
         if league_or_source_changed and self._loader is None:
             self.refresh_prices(force=False)
 
@@ -776,8 +874,10 @@ class ControlPanelWindow(QMainWindow):
 
     def _on_hotkeys_changed(self) -> None:
         self.config.scan_hotkey = self.scan_key_edit.text().strip().lower() or "f7"
+        self.config.filter_hotkey = self.filter_key_edit.text().strip().lower()
         self.config.hover_hotkey = self.hover_key_edit.text().strip().lower()
         self.scan_key_edit.setText(self.config.scan_hotkey)
+        self.filter_key_edit.setText(self.config.filter_hotkey)
         self.hover_key_edit.setText(self.config.hover_hotkey)
         self.config.hold_to_show = self.hold_checkbox.isChecked()
         self.config.save()
@@ -787,6 +887,7 @@ class ControlPanelWindow(QMainWindow):
             hover_key=self.config.hover_hotkey,
             clear_key=self.config.clear_hotkey,
             hold_to_show=self.config.hold_to_show,
+            filter_key=self.config.filter_hotkey,
         )
 
     def refresh_prices(self, force: bool = False) -> None:
@@ -814,6 +915,7 @@ class ControlPanelWindow(QMainWindow):
         self.overlay.set_divine_per_mirror(catalog.rates.divine_per_mirror)
         self._loader = None
         self.refresh_btn.setEnabled(True)
+        self._refresh_defer_ui()
 
         self.league_combo.blockSignals(True)
         self.league_combo.clear()
@@ -825,10 +927,11 @@ class ControlPanelWindow(QMainWindow):
         self.config.league = catalog.league
         self.config.save()
 
+        f_hk = (self.config.filter_hotkey or "f6").upper()
         msg = (
             f"Listo ({catalog.rates.source}) · {catalog.league} · "
             f"{len(catalog.entries)} ítems · 1 Div = {catalog.rates.exalted_per_divine:.0f} Ex\n"
-            f"Modo Ritual: auto-escaneo al abrir Favours · {self.config.scan_hotkey.upper()} manual · ESC ocultar"
+            f"Ritual: auto-escaneo · {self.config.scan_hotkey.upper()} manual · {f_hk} filtro rápido · ESC ocultar"
         )
         self.status_label.setText(msg)
         self.overlay.show_toast(f"PoE 2 Ritual Overlay listo · 1 Div = {catalog.rates.exalted_per_divine:.0f} Ex")
@@ -975,7 +1078,7 @@ class ControlPanelWindow(QMainWindow):
             oy=oy,
             zones=enabled_zones,
             match_threshold=self.config.match_threshold,
-            min_exalted=self.config.min_exalted_to_show,
+            min_exalted=0.0,
             check_open=self.config.auto_detect_open_panels,
             read_stacks=self.config.read_stack_sizes,
             silent_empty=silent_empty,
@@ -983,6 +1086,70 @@ class ControlPanelWindow(QMainWindow):
         worker.finished_scan.connect(self._on_grid_scan_finished)
         self._scan_threads.append(worker)
         worker.start()
+
+    def _effective_min_exalted(self) -> float:
+        val = float(self.config.min_exalted_to_show)
+        if val < 0.0:
+            # Dynamic ">= 1 Divine" quick-filter preset
+            return float(self.catalog.rates.exalted_per_divine) if self.catalog else 300.0
+        return val
+
+    def _current_filter_label(self) -> str:
+        hk = (self.config.filter_hotkey or "f6").upper()
+        val = float(self.config.min_exalted_to_show)
+        if val < 0.0:
+            return f"≥ 1 Div ({hk})"
+        if val <= 0.0:
+            return f"Todo ({hk})"
+        return f"≥ {val:.0f} Ex ({hk})"
+
+    def _handle_filter_cycle(self) -> None:
+        if self.config.only_when_poe2_focused and not is_poe2_foreground():
+            return
+        presets = [0.0, 5.0, 20.0, -1.0]
+        cur = float(self.config.min_exalted_to_show)
+        next_idx = 0
+        for i, p in enumerate(presets):
+            if abs(cur - p) < 0.5:
+                next_idx = (i + 1) % len(presets)
+                break
+        new_val = presets[next_idx]
+        self.config.min_exalted_to_show = new_val
+        self.config.save()
+        self._sync_filter_controls()
+
+        if self.overlay.has_scan_results and self._last_scan_zones:
+            self._apply_scan_display()
+        else:
+            self.overlay.show_toast(f"Filtro Ritual: {self._current_filter_label()}", duration_ms=1600)
+
+    def _apply_scan_display(self) -> None:
+        if not self._last_scan_zones:
+            return
+        min_ex = self._effective_min_exalted()
+        visible = [d for d in self._last_scan_raw_detections if d.total_exalted >= min_ex]
+        hidden_count = max(0, len(self._last_scan_raw_detections) - len(visible))
+
+        reroll_guard_item: Optional[DetectedItem] = None
+        if self.config.reroll_guard_enabled and "ritual" in self._active_zone_types:
+            ritual_names = {z.name for z in self._last_scan_zones if z.zone_type == "ritual"}
+            ritual_dets = [d for d in self._last_scan_raw_detections if d.zone_name in ritual_names]
+            jackpots = find_divine_jackpots(ritual_dets, self.config.divine_alert_threshold)
+            if jackpots:
+                reroll_guard_item = jackpots[0]
+
+        defer_pending = self._last_defer_pending if self.config.defer_tracker_enabled else []
+        defer_returned = self._last_defer_returned if self.config.defer_tracker_enabled else []
+
+        self.overlay.set_scan_results(
+            self._last_scan_zones,
+            visible,
+            reroll_guard_item=reroll_guard_item,
+            defer_pending=defer_pending,
+            defer_returned=defer_returned,
+            filter_label=self._current_filter_label(),
+            hidden_count=hidden_count,
+        )
 
     def _on_grid_scan_finished(
         self,
@@ -1004,6 +1171,9 @@ class ControlPanelWindow(QMainWindow):
         self._active_zone_types = active_types
 
         if all_detections:
+            self._last_scan_zones = list(refined_zones)
+            self._last_scan_raw_detections = list(all_detections)
+
             by_zone: dict[str, list[DetectedItem]] = {}
             for d in all_detections:
                 by_zone.setdefault(d.zone_name, []).append(d)
@@ -1014,9 +1184,24 @@ class ControlPanelWindow(QMainWindow):
                     if rec is not None:
                         self._refresh_session_ui()
 
-            self.overlay.set_scan_results(refined_zones, all_detections)
+            if self.config.defer_tracker_enabled and "ritual" in active_types:
+                ritual_names = {z.name for z in refined_zones if z.zone_type == "ritual"}
+                ritual_dets = [d for d in all_detections if d.zone_name in ritual_names]
+                pending, returned = self.defer_tracker.observe_ritual_scan(
+                    ritual_dets,
+                    min_track_exalted=self.config.defer_min_exalted,
+                    divine_threshold=self.config.divine_alert_threshold,
+                )
+                self._last_defer_pending = pending
+                self._last_defer_returned = returned
+                self._refresh_defer_ui()
+            else:
+                self._last_defer_pending = []
+                self._last_defer_returned = []
+
+            self._apply_scan_display()
             self.status_label.setText(
-                f"Escaneo completado ({elapsed_ms:.0f} ms): {len(all_detections)} ítems en {len(refined_zones)} zona(s)."
+                f"Escaneo completado ({elapsed_ms:.0f} ms): {len(all_detections)} ítems · {self._current_filter_label()}"
             )
             jackpots = find_divine_jackpots(all_detections, self.config.divine_alert_threshold)
             if jackpots and self.config.divine_alert_sound:
@@ -1026,12 +1211,12 @@ class ControlPanelWindow(QMainWindow):
                     self._last_alerted_jackpot = key
                     play_divine_chime()
         else:
+            self._last_scan_zones = []
+            self._last_scan_raw_detections = []
             self.overlay.clear_scan_results()
             self._active_zone_types.clear()
             if not silent_empty:
-                self.overlay.show_toast(
-                    f"No se detectó Ritual Favours abierto (o sin ítems ≥ {self.config.min_exalted_to_show:.0f} ex)"
-                )
+                self.overlay.show_toast("No se detectó Ritual Favours abierto")
 
     def _on_clipboard_changed(self) -> None:
         """Instantly price any PoE 2 item copied directly with Ctrl+C in-game (works even if PoE 2 runs as Admin)."""
@@ -1237,6 +1422,45 @@ class ControlPanelWindow(QMainWindow):
                 f"[{ts}] {rec.zone_name} · {rec.item_count} ítems · {rec.total_exalted:.0f} ex "
                 f"(Top: {rec.best_item_name})"
             )
+
+    def _refresh_defer_ui(self) -> None:
+        if not hasattr(self, "defer_list"):
+            return
+        self.defer_list.clear()
+        pending = self.defer_tracker.pending_items()
+        if not pending:
+            self.defer_list.addItem("Sin ítems pendientes — se registran solos al ver ítems ≥ 50 Ex / ≥ 1 Div en Ritual.")
+            return
+        mir_rate = self.catalog.rates.divine_per_mirror if self.catalog else 1500.0
+        for it in pending:
+            amt, cur_key, _ = format_price_parts(
+                it.exalted_value, it.divine_value, self.config.display_unit, mir_rate, round_whole=True
+            )
+            unit = "Mir" if cur_key == "mirror" else ("Div" if cur_key == "divine" else "Ex")
+            seen_txt = f" · Visto ×{it.times_seen}" if it.times_seen > 1 else ""
+            self.defer_list.addItem(f"{it.name} — {amt} {unit}{seen_txt}")
+
+    def _mark_selected_defer_bought(self) -> None:
+        row = self.defer_list.currentRow()
+        pending = self.defer_tracker.pending_items()
+        if 0 <= row < len(pending):
+            name = pending[row].name
+            self.defer_tracker.mark_bought(name)
+            self._last_defer_pending = [it for it in self._last_defer_pending if it.name != name]
+            self._last_defer_returned = [it for it in self._last_defer_returned if it.name != name]
+            self._refresh_defer_ui()
+            if self.overlay.has_scan_results:
+                self._apply_scan_display()
+            self.overlay.show_toast(f"Marcado comprado: {name}")
+
+    def _clear_pending_defers(self) -> None:
+        self.defer_tracker.clear_pending()
+        self._last_defer_pending = []
+        self._last_defer_returned = []
+        self._refresh_defer_ui()
+        if self.overlay.has_scan_results:
+            self._apply_scan_display()
+        self.overlay.show_toast("Lista de Defer pendientes limpiada")
 
     def _export_session_csv(self) -> None:
         path_str, _ = QFileDialog.getSaveFileName(
