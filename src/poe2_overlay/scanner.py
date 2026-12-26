@@ -27,6 +27,7 @@ class _TemplateMeta:
     alpha: np.ndarray       # (th, tw) uint8
     grad_mag: np.ndarray    # (th, tw) float32 Sobel gradient magnitude
     hsv_hist: np.ndarray    # unit-norm HSV foreground histogram
+    fg_std: float           # foreground intensity/color standard deviation for contrast sanity
 
 
 @dataclass
@@ -198,6 +199,7 @@ class GridItemScanner:
                     alpha=t_a,
                     grad_mag=_compute_grad_mag(t_bgr),
                     hsv_hist=_compute_fg_hsv_hist(t_bgr, t_mask),
+                    fg_std=float(t_bgr[t_mask > 0].std()),
                 )
                 grouped.setdefault((gw, gh, tw, th), []).append(
                     (meta, (t_zm / t_norm).ravel(), m_f.ravel(), m_cnt)
@@ -281,10 +283,10 @@ class GridItemScanner:
         zone_f = zone_u8.astype(np.float32)
         zone_sq = (zone_f * zone_f).sum(axis=2)
 
-        # (gw, gh, r, c) -> (best_comb, second_comb, grad_z, hist_sim, leak, raw_z, entry, dimmed, dimmed_ritual)
+        # (gw, gh, r, c) -> (best_comb, second_comb, grad_z, hist_sim, leak, raw_z, std_ratio, entry, dimmed, dimmed_ritual)
         best_by_win: dict[
             tuple[int, int, int, int],
-            tuple[float, float, float, float, float, float, PriceEntry, bool, bool],
+            tuple[float, float, float, float, float, float, float, PriceEntry, bool, bool],
         ] = {}
 
         for grp in self.groups:
@@ -367,7 +369,7 @@ class GridItemScanner:
                     if cur is None or comb > cur[0]:
                         sec = (
                             cur[0]
-                            if (cur is not None and cur[6].name != meta.entry.name)
+                            if (cur is not None and cur[7].name != meta.entry.name)
                             else (cur[1] if cur is not None else 0.0)
                         )
                         gz = _compute_grad_zncc(sl_u8, meta.grad_mag, meta.mask)
@@ -376,9 +378,11 @@ class GridItemScanner:
                             if (gw == 1 and gh == 1)
                             else 0.0
                         )
-                        cur = (comb, sec, gz, hist_sim, leak, zv, meta.entry, dimmed, dimmed_ritual)
-                    elif meta.entry.name != cur[6].name and comb > cur[1]:
-                        cur = (cur[0], comb, cur[2], cur[3], cur[4], cur[5], cur[6], cur[7], cur[8])
+                        p_fg_std = float(sl_u8[meta.mask > 0].std()) if (gw == 1 and gh == 1) else meta.fg_std
+                        std_ratio = p_fg_std / max(1.0, meta.fg_std)
+                        cur = (comb, sec, gz, hist_sim, leak, zv, std_ratio, meta.entry, dimmed, dimmed_ritual)
+                    elif meta.entry.name != cur[7].name and comb > cur[1]:
+                        cur = (cur[0], comb, cur[2], cur[3], cur[4], cur[5], cur[6], cur[7], cur[8], cur[9])
 
                 if cur is not None:
                     best_by_win[key] = cur
@@ -387,7 +391,18 @@ class GridItemScanner:
         ch = rz.cell_height
         raw_matches: list[DetectedItem] = []
 
-        for (gw, gh, r, c), (comb, sec, gz, hist_sim, leak, raw_z, entry, dimmed, dimmed_ritual) in best_by_win.items():
+        for (gw, gh, r, c), (
+            comb,
+            sec,
+            gz,
+            hist_sim,
+            leak,
+            raw_z,
+            std_ratio,
+            entry,
+            dimmed,
+            dimmed_ritual,
+        ) in best_by_win.items():
             eff_thresh = match_threshold if (gw * gh) == 1 else max(0.60, match_threshold - 0.05)
             margin = comb - sec
 
@@ -403,6 +418,9 @@ class GridItemScanner:
             if (gw * gh) == 1 and not is_dimmed_ritual_match:
                 # Color sanity check against random Rare rings/amulets
                 if comb < 0.78 and hist_sim < 0.35:
+                    continue
+                # Contrast sanity check rejects pitch-dark/tooltip-dimmed rings matching bright icons like Ulaman's Gaze
+                if std_ratio < 0.35 and raw_z < 0.88:
                     continue
                 # Sobel edge-structure check eliminates generic bright-center false positives (e.g. Ulaman's Gaze on belts/rings)
                 if gz < 0.34 and raw_z < 0.84:

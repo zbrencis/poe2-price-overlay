@@ -1,4 +1,4 @@
 """PoE 2 Price Overlay — Hybrid visual grid scanner & clipboard price checker."""
 
-__version__ = "2.5.1"
+__version__ = "2.6.0"
 __app_name__ = "PoE2 Price Overlay"

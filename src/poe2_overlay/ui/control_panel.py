@@ -39,12 +39,12 @@ from .. import __version__
 from ..alerts import find_divine_jackpots, play_divine_chime
 from ..clipboard_parser import parse_poe2_clipboard, price_clipboard_item
 from ..config import OverlayConfig
-from ..grid_detector import compute_zone_signature, is_panel_open
+from ..grid_detector import compute_zone_signature, is_panel_open, refine_zone_grid
 from ..hotkeys import GlobalHotkeyManager, SENTINEL_TEXT, is_native_ctrl_c, trigger_copy_and_read_clipboard
 from ..models import ClipboardPriceResult, DetectedItem, ScanZone, format_price, format_price_parts
 from ..pricing import PriceCatalog, PricingClient
 from ..scanner import GridItemScanner
-from ..screen_capture import capture_screen_bgr, get_cursor_pos, get_primary_screen_size, is_poe2_foreground
+from ..screen_capture import capture_region_bgr, capture_screen_bgr, get_cursor_pos, get_primary_screen_size, is_poe2_foreground
 from ..session_tracker import SessionLootTracker
 from ..trade_api import PoE2TradeClient
 from ..updater import UpdateInfo, check_for_update, download_installer, launch_silent_installer
@@ -388,6 +388,8 @@ class ControlPanelWindow(QMainWindow):
         self._last_ritual_sig: Optional[np.ndarray] = None
         self._active_zone_types: set[str] = set()
         self._ritual_closed_streak: int = 0
+        self._ritual_was_open: bool = False
+        self._ritual_manually_hidden: bool = False
         self._last_alerted_jackpot: str = ""
         self._suppress_clipboard_until: float = 0.0
 
@@ -403,7 +405,7 @@ class ControlPanelWindow(QMainWindow):
         self.price_popup = PriceCheckPopup(self.trade_client, icon_cache=self.currency_icons)
         self.price_popup.trade_url_changed.connect(self._set_last_trade_url)
 
-        self.setWindowTitle(f"PoE 2 Price Overlay v{__version__} — Ritual / Inventario / Stash / Trade2")
+        self.setWindowTitle(f"PoE 2 Ritual Overlay v{__version__}")
         self.setWindowIcon(_make_tray_icon())
         self.setMinimumWidth(510)
         self.setStyleSheet(DARK_STYLESHEET)
@@ -426,7 +428,7 @@ class ControlPanelWindow(QMainWindow):
         layout.setSpacing(9)
 
         head_row = QHBoxLayout()
-        title = QLabel(f"Path of Exile 2 — Overlay de Precios v{__version__}")
+        title = QLabel(f"Path of Exile 2 — Ritual Overlay v{__version__}")
         title.setStyleSheet("font-size: 15px; font-weight: 700; color: #F3D287;")
         head_row.addWidget(title)
         head_row.addStretch(1)
@@ -469,13 +471,13 @@ class ControlPanelWindow(QMainWindow):
         layout.addWidget(self.status_label)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_general_tab(), "General y Atajos")
-        self.tabs.addTab(self._build_zones_tab(), "Zonas y Stash")
+        self.tabs.addTab(self._build_general_tab(), "Ritual y Atajos")
+        self.tabs.addTab(self._build_zones_tab(), "Zonas y Calibración")
         self.tabs.addTab(self._build_session_tab(), "Historial de Sesión")
         layout.addWidget(self.tabs)
 
         foot = QHBoxLayout()
-        self.scan_now_btn = QPushButton(f"Escanear ahora ({self.config.scan_hotkey.upper()})")
+        self.scan_now_btn = QPushButton(f"Escanear Ritual ({self.config.scan_hotkey.upper()})")
         self.scan_now_btn.setObjectName("primaryBtn")
         self.scan_now_btn.clicked.connect(self.trigger_grid_scan)
         foot.addWidget(self.scan_now_btn)
@@ -543,57 +545,47 @@ class ControlPanelWindow(QMainWindow):
         econ_form.addRow(self.refresh_btn)
         lay.addWidget(econ_box)
 
-        hk_box = QGroupBox("Atajos y Funciones Inteligentes")
+        hk_box = QGroupBox("Ritual y Atajos")
         hk_form = QFormLayout(hk_box)
 
         self.scan_key_edit = QLineEdit(self.config.scan_hotkey)
         self.scan_key_edit.editingFinished.connect(self._on_hotkeys_changed)
-        hk_form.addRow("Escanear cuadrícula:", self.scan_key_edit)
+        hk_form.addRow("Escanear / ocultar Ritual:", self.scan_key_edit)
 
         self.hover_key_edit = QLineEdit(self.config.hover_hotkey)
-        self.hover_key_edit.setPlaceholderText("ctrl+c (o alt+d, f8...)")
+        self.hover_key_edit.setPlaceholderText("Vacío = desactivado (sin conflicto con otros overlays)")
         self.hover_key_edit.editingFinished.connect(self._on_hotkeys_changed)
-        hk_form.addRow("Ver ítem específico (ej. ctrl+c, alt+d, f8):", self.hover_key_edit)
+        hk_form.addRow("Ítem individual (opcional):", self.hover_key_edit)
 
-        self.hold_checkbox = QCheckBox("Mantener pulsado para ver (ocultar al soltar)")
-        self.hold_checkbox.setChecked(self.config.hold_to_show)
-        self.hold_checkbox.stateChanged.connect(self._on_hotkeys_changed)
-        hk_form.addRow(self.hold_checkbox)
+        self.ritual_open_cb = QCheckBox("Auto-escanear automáticamente al abrir Ritual Favours (sin pulsar F7)")
+        self.ritual_open_cb.setChecked(self.config.auto_scan_ritual_open)
+        self.ritual_open_cb.stateChanged.connect(self._on_settings_changed)
+        hk_form.addRow(self.ritual_open_cb)
 
-        self.auto_panel_cb = QCheckBox("Auto-detectar paneles abiertos (ignora zonas cerradas)")
-        self.auto_panel_cb.setChecked(self.config.auto_detect_open_panels)
-        self.auto_panel_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.auto_panel_cb)
-
-        self.ritual_reroll_cb = QCheckBox("Auto-reescanear al rerollear Ritual Favours")
+        self.ritual_reroll_cb = QCheckBox("Auto-reescanear al dar Reroll en Ritual Favours")
         self.ritual_reroll_cb.setChecked(self.config.auto_scan_ritual_reroll)
         self.ritual_reroll_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.ritual_reroll_cb)
+
+        self.divine_alert_cb = QCheckBox("Sonido suave de alerta cuando aparece un ítem ≥ 1 Divine")
+        self.divine_alert_cb.setChecked(self.config.divine_alert_sound)
+        self.divine_alert_cb.stateChanged.connect(self._on_settings_changed)
+        hk_form.addRow(self.divine_alert_cb)
 
         self.stacks_cb = QCheckBox("Leer tamaños de stack automáticamente (×20, ×10...)")
         self.stacks_cb.setChecked(self.config.read_stack_sizes)
         self.stacks_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.stacks_cb)
 
-        self.live_trade_cb = QCheckBox("Búsqueda en vivo en PoE 2 Trade para Uniques y Raros (Ctrl+C / atajo)")
-        self.live_trade_cb.setChecked(self.config.live_trade_for_rares)
-        self.live_trade_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.live_trade_cb)
+        self.auto_panel_cb = QCheckBox("Auto-detectar paneles abiertos (ignora zonas cerradas)")
+        self.auto_panel_cb.setChecked(self.config.auto_detect_open_panels)
+        self.auto_panel_cb.stateChanged.connect(self._on_settings_changed)
+        hk_form.addRow(self.auto_panel_cb)
 
-        self.interactive_popup_cb = QCheckBox("Popup interactivo con checkboxes de stats (estilo Exiled Exchange 2)")
-        self.interactive_popup_cb.setChecked(self.config.interactive_price_check)
-        self.interactive_popup_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.interactive_popup_cb)
-
-        self.auto_ctrl_c_cb = QCheckBox("Mostrar precio automáticamente al pulsar Ctrl+C sobre un ítem")
-        self.auto_ctrl_c_cb.setChecked(self.config.auto_price_on_ctrl_c)
-        self.auto_ctrl_c_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.auto_ctrl_c_cb)
-
-        self.divine_alert_cb = QCheckBox("Alerta sonora y banner para ítems ≥ 1 Divine")
-        self.divine_alert_cb.setChecked(self.config.divine_alert_sound)
-        self.divine_alert_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.divine_alert_cb)
+        self.hold_checkbox = QCheckBox("Mantener pulsado F7 para ver (ocultar al soltar)")
+        self.hold_checkbox.setChecked(self.config.hold_to_show)
+        self.hold_checkbox.stateChanged.connect(self._on_hotkeys_changed)
+        hk_form.addRow(self.hold_checkbox)
 
         self.poe_only_checkbox = QCheckBox("Solo activar atajos cuando PoE 2 esté en primer plano")
         self.poe_only_checkbox.setChecked(self.config.only_when_poe2_focused)
@@ -707,10 +699,10 @@ class ControlPanelWindow(QMainWindow):
         interval_ms = max(10, self.config.auto_refresh_minutes) * 60 * 1000
         self._price_refresh_timer.start(interval_ms)
 
-        # Lightweight Ritual reroll watcher (only runs when overlay badges are active!)
+        # Lightweight Ritual watcher (auto-open, auto-reroll, auto-hide using ~2ms ROI capture)
         self._ritual_watcher = QTimer(self)
         self._ritual_watcher.timeout.connect(self._poll_ritual_reroll)
-        self._ritual_watcher.start(1100)
+        self._ritual_watcher.start(750)
 
     def _connect_hotkey_signals(self) -> None:
         self._sig_scan_press.connect(self._handle_scan_press)
@@ -721,6 +713,8 @@ class ControlPanelWindow(QMainWindow):
     def _handle_clear_press(self) -> None:
         self._scan_req_id += 1
         self._scan_in_progress = False
+        if self._ritual_was_open:
+            self._ritual_manually_hidden = True
         self.overlay.clear_all()
         self.price_popup.hide()
 
@@ -755,11 +749,9 @@ class ControlPanelWindow(QMainWindow):
         self.config.min_exalted_to_show = float(self.min_ex_spin.value())
         self.config.badge_scale = float(self.badge_scale_combo.currentData() or 1.22)
         self.config.auto_detect_open_panels = self.auto_panel_cb.isChecked()
+        self.config.auto_scan_ritual_open = self.ritual_open_cb.isChecked()
         self.config.auto_scan_ritual_reroll = self.ritual_reroll_cb.isChecked()
         self.config.read_stack_sizes = self.stacks_cb.isChecked()
-        self.config.live_trade_for_rares = self.live_trade_cb.isChecked()
-        self.config.interactive_price_check = self.interactive_popup_cb.isChecked()
-        self.config.auto_price_on_ctrl_c = self.auto_ctrl_c_cb.isChecked()
         self.config.divine_alert_sound = self.divine_alert_cb.isChecked()
         self.config.highlight_best_pick = False
         self.config.only_when_poe2_focused = self.poe_only_checkbox.isChecked()
@@ -784,12 +776,12 @@ class ControlPanelWindow(QMainWindow):
 
     def _on_hotkeys_changed(self) -> None:
         self.config.scan_hotkey = self.scan_key_edit.text().strip().lower() or "f7"
-        self.config.hover_hotkey = self.hover_key_edit.text().strip().lower() or "ctrl+c"
+        self.config.hover_hotkey = self.hover_key_edit.text().strip().lower()
         self.scan_key_edit.setText(self.config.scan_hotkey)
         self.hover_key_edit.setText(self.config.hover_hotkey)
         self.config.hold_to_show = self.hold_checkbox.isChecked()
         self.config.save()
-        self.scan_now_btn.setText(f"Escanear ahora ({self.config.scan_hotkey.upper()})")
+        self.scan_now_btn.setText(f"Escanear Ritual ({self.config.scan_hotkey.upper()})")
         self.hotkeys.update_keys(
             scan_key=self.config.scan_hotkey,
             hover_key=self.config.hover_hotkey,
@@ -836,11 +828,10 @@ class ControlPanelWindow(QMainWindow):
         msg = (
             f"Listo ({catalog.rates.source}) · {catalog.league} · "
             f"{len(catalog.entries)} ítems · 1 Div = {catalog.rates.exalted_per_divine:.0f} Ex\n"
-            f"Atajos: {self.config.scan_hotkey.upper()} escanear cuadrícula · "
-            f"{self.config.hover_hotkey.upper()} ver ítem específico · ESC ocultar"
+            f"Modo Ritual: auto-escaneo al abrir Favours · {self.config.scan_hotkey.upper()} manual · ESC ocultar"
         )
         self.status_label.setText(msg)
-        self.overlay.show_toast(f"PoE 2 Overlay v2 listo · 1 Div = {catalog.rates.exalted_per_divine:.0f} Ex")
+        self.overlay.show_toast(f"PoE 2 Ritual Overlay listo · 1 Div = {catalog.rates.exalted_per_divine:.0f} Ex")
 
     def _on_prices_failed(self, err: str) -> None:
         self._loader = None
@@ -848,33 +839,43 @@ class ControlPanelWindow(QMainWindow):
         self.status_label.setText(f"Error cargando precios: {err}")
 
     def _poll_ritual_reroll(self) -> None:
-        """Auto-rescan Ritual Favours when the player clicks Reroll while Ritual badges are showing."""
-        if (
-            not self.config.auto_scan_ritual_reroll
-            or not self.overlay.has_scan_results
-            or "ritual" not in self._active_zone_types
-            or self._scan_in_progress
+        """Watch Ritual Favours with a ~2ms ROI grab: auto-scan on open, auto-rescan on Reroll, auto-hide on close."""
+        if self.scanner is None or self._scan_in_progress:
+            return
+        if not self.config.auto_scan_ritual_open and not (
+            self.config.auto_scan_ritual_reroll and self.overlay.has_scan_results and "ritual" in self._active_zone_types
         ):
-            self._last_ritual_sig = None
-            self._ritual_closed_streak = 0
             return
-        if self.scanner is None or (self.config.only_when_poe2_focused and not is_poe2_foreground()):
+        # Never waste CPU polling when PoE 2 isn't the active window (unless overlay is still displaying stale badges)
+        poe_active = is_poe2_foreground()
+        if not poe_active and not self.overlay.has_scan_results:
             return
+        if self.config.only_when_poe2_focused and not poe_active:
+            return
+
         ritual_zones = [z for z in self.config.zones if z.enabled and z.zone_type == "ritual"]
         if not ritual_zones:
             return
+        rz = ritual_zones[0]
+        pad = 24
+        cap_x = max(0, rz.x - pad)
+        cap_y = max(0, rz.y - pad)
+        cap_w = rz.width + (rz.x - cap_x) + pad
+        cap_h = rz.height + (rz.y - cap_y) + pad
 
         try:
-            with self.overlay.excluded_from_capture():
-                screen_bgr, ox, oy = capture_screen_bgr()
+            if self.overlay.has_scan_results:
+                with self.overlay.excluded_from_capture():
+                    roi_bgr = capture_region_bgr(cap_x, cap_y, cap_w, cap_h)
+            else:
+                roi_bgr = capture_region_bgr(cap_x, cap_y, cap_w, cap_h)
         except Exception:
             return
 
-        rz = ritual_zones[0]
         local = ScanZone(
             name=rz.name,
-            x=rz.x - ox,
-            y=rz.y - oy,
+            x=rz.x - cap_x,
+            y=rz.y - cap_y,
             width=rz.width,
             height=rz.height,
             cols=rz.cols,
@@ -882,28 +883,47 @@ class ControlPanelWindow(QMainWindow):
             enabled=True,
             zone_type=rz.zone_type,
         )
-        if not is_panel_open(screen_bgr, local):
-            self._ritual_closed_streak += 1
-            # Only clear if Ritual has been closed for 2 consecutive checks AND no other zone (Inventory/Stash) is shown
-            if self._ritual_closed_streak >= 2:
-                self._last_ritual_sig = None
-                self._ritual_closed_streak = 0
-                if self._active_zone_types == {"ritual"}:
-                    self.overlay.clear_scan_results()
-                    self._active_zone_types.clear()
+        refined = refine_zone_grid(roi_bgr, local)
+        panel_open = is_panel_open(roi_bgr, refined)
+
+        if not panel_open:
+            self._ritual_was_open = False
+            self._ritual_manually_hidden = False
+            if self.overlay.has_scan_results and "ritual" in self._active_zone_types:
+                self._ritual_closed_streak += 1
+                if self._ritual_closed_streak >= 2:
+                    self._last_ritual_sig = None
+                    self._ritual_closed_streak = 0
+                    if self._active_zone_types == {"ritual"}:
+                        self.overlay.clear_scan_results()
+                        self._active_zone_types.clear()
             return
 
         self._ritual_closed_streak = 0
-        sig = compute_zone_signature(screen_bgr, local)
-        if sig is None:
-            return
-        if self._last_ritual_sig is not None:
-            diff = float(np.abs(sig - self._last_ritual_sig).mean())
-            if diff > 14.0:
+        sig = compute_zone_signature(roi_bgr, refined)
+
+        # Case 1: Ritual Favours just opened -> auto-scan without pressing F7!
+        if not self._ritual_was_open:
+            self._ritual_was_open = True
+            if self.config.auto_scan_ritual_open and not self._ritual_manually_hidden and not self.overlay.has_scan_results:
                 self._last_ritual_sig = sig
                 self.trigger_grid_scan(silent_empty=True)
-        else:
-            self._last_ritual_sig = sig
+                return
+
+        # Case 2: Ritual Favours already showing -> auto-rescan on Reroll
+        if (
+            self.config.auto_scan_ritual_reroll
+            and self.overlay.has_scan_results
+            and "ritual" in self._active_zone_types
+            and sig is not None
+        ):
+            if self._last_ritual_sig is not None:
+                diff = float(np.abs(sig - self._last_ritual_sig).mean())
+                if diff > 14.0:
+                    self._last_ritual_sig = sig
+                    self.trigger_grid_scan(silent_empty=True)
+            else:
+                self._last_ritual_sig = sig
 
     def _handle_scan_press(self) -> None:
         if self.config.only_when_poe2_focused and not is_poe2_foreground():
@@ -911,10 +931,12 @@ class ControlPanelWindow(QMainWindow):
         if not self.config.hold_to_show and self.overlay.has_scan_results:
             self._scan_req_id += 1
             self._scan_in_progress = False
+            self._ritual_manually_hidden = True
             self.overlay.clear_scan_results()
             self._last_ritual_sig = None
             self._active_zone_types.clear()
             return
+        self._ritual_manually_hidden = False
         self.trigger_grid_scan()
 
     def _handle_scan_release(self) -> None:
@@ -997,19 +1019,10 @@ class ControlPanelWindow(QMainWindow):
                 f"Escaneo completado ({elapsed_ms:.0f} ms): {len(all_detections)} ítems en {len(refined_zones)} zona(s)."
             )
             jackpots = find_divine_jackpots(all_detections, self.config.divine_alert_threshold)
-            if jackpots:
+            if jackpots and self.config.divine_alert_sound:
                 top = jackpots[0]
-                mir_rate = self.catalog.rates.divine_per_mirror if self.catalog else 1500.0
-                amt, ckey, _ = format_price_parts(
-                    top.total_exalted,
-                    top.total_divine,
-                    display_unit="auto",
-                    divine_per_mirror=mir_rate,
-                    round_whole=True,
-                )
                 key = f"{top.zone_name}:{top.entry.name}:{top.col},{top.row}"
-                self.overlay.show_jackpot_banner(f"★ JACKPOT: {top.entry.name} · {amt} ★", currency_key=ckey)
-                if self.config.divine_alert_sound and key != self._last_alerted_jackpot:
+                if key != self._last_alerted_jackpot:
                     self._last_alerted_jackpot = key
                     play_divine_chime()
         else:
@@ -1017,8 +1030,7 @@ class ControlPanelWindow(QMainWindow):
             self._active_zone_types.clear()
             if not silent_empty:
                 self.overlay.show_toast(
-                    f"Sin ítems >= {self.config.min_exalted_to_show:.1f} ex en paneles abiertos "
-                    f"(usa {self.config.hover_hotkey.upper()} para raros)"
+                    f"No se detectó Ritual Favours abierto (o sin ítems ≥ {self.config.min_exalted_to_show:.0f} ex)"
                 )
 
     def _on_clipboard_changed(self) -> None:

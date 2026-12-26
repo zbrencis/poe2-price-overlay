@@ -33,6 +33,22 @@ def capture_screen_bgr(monitor_index: int = 1) -> tuple[np.ndarray, int, int]:
         return bgr, int(mon["left"]), int(mon["top"])
 
 
+def capture_region_bgr(x: int, y: int, width: int, height: int) -> np.ndarray:
+    """Capture a small rectangular screen region into a BGR numpy array (fast ~2ms ROI grab)."""
+    import mss
+
+    region = {
+        "left": int(x),
+        "top": int(y),
+        "width": max(1, int(width)),
+        "height": max(1, int(height)),
+    }
+    with mss.mss() as sct:
+        raw = sct.grab(region)
+        bgra = np.array(raw, dtype=np.uint8)
+        return bgra[:, :, :3].copy()
+
+
 def get_cursor_pos() -> tuple[int, int]:
     """Return current global mouse cursor position (x, y)."""
     if sys.platform == "win32":

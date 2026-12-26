@@ -117,7 +117,7 @@ def test_format_price_parts_round_whole() -> None:
     )
 
 
-def test_hotkey_spec_and_ctrl_c_migration() -> None:
+def test_hotkey_spec_and_ritual_only_migration() -> None:
     from poe2_overlay.hotkeys import is_native_ctrl_c, parse_hotkey_spec
 
     assert parse_hotkey_spec("ctrl+c") == (frozenset({"ctrl"}), "c")
@@ -129,13 +129,27 @@ def test_hotkey_spec_and_ctrl_c_migration() -> None:
     assert is_native_ctrl_c("alt+d") is False
     assert is_native_ctrl_c("f8") is False
 
-    migrated = OverlayConfig.from_dict({"config_version": 2, "hover_hotkey": "f8"})
-    assert migrated.hover_hotkey == "ctrl+c"
-    assert migrated.config_version == 3
+    migrated = OverlayConfig.from_dict(
+        {
+            "config_version": 3,
+            "hover_hotkey": "ctrl+c",
+            "auto_price_on_ctrl_c": True,
+            "zones": [
+                {"name": "Ritual Favours", "x": 10, "y": 10, "width": 500, "height": 500, "cols": 12, "rows": 10, "enabled": True, "zone_type": "ritual"},
+                {"name": "Inventory", "x": 1000, "y": 500, "width": 500, "height": 250, "cols": 12, "rows": 5, "enabled": True, "zone_type": "inventory"},
+            ],
+        }
+    )
+    assert migrated.config_version == 4
+    assert migrated.hover_hotkey == ""
+    assert migrated.auto_price_on_ctrl_c is False
+    assert migrated.auto_scan_ritual_open is True
+    assert migrated.zones[0].enabled is True
+    assert migrated.zones[1].enabled is False
 
-    preserved = OverlayConfig.from_dict({"config_version": 2, "hover_hotkey": "alt+d"})
+    preserved = OverlayConfig.from_dict({"config_version": 3, "hover_hotkey": "alt+d"})
     assert preserved.hover_hotkey == "alt+d"
-    assert preserved.config_version == 3
+    assert preserved.config_version == 4
 
 
 def test_clipboard_currency_stack(tmp_path: Path) -> None:

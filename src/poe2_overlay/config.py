@@ -24,8 +24,8 @@ class OverlayConfig:
     league: str = "Conquerors of Wraeclast"
     price_source: str = "poe.ninja"  # "poe.ninja" (with poe2scout fallback) | "poe2scout"
     display_unit: str = "auto"  # "auto" | "exalted" | "divine"
-    scan_hotkey: str = "f7"  # Hold or toggle to scan grid zones
-    hover_hotkey: str = "ctrl+c"  # Hover over any item -> open price check (configurable: ctrl+c, alt+d, f8, etc.)
+    scan_hotkey: str = "f7"  # Hold or toggle to scan Ritual Favours
+    hover_hotkey: str = ""  # Empty = disabled (no conflict with PoE Overlay II / Exiled Exchange 2)
     clear_hotkey: str = "escape"
     hold_to_show: bool = False  # False = toggle on press; True = show while held
     min_exalted_to_show: float = 0.0
@@ -34,16 +34,17 @@ class OverlayConfig:
     show_zone_totals: bool = True
     badge_opacity: float = 0.96
     badge_scale: float = 1.22  # 1.0 = Normal, 1.22 = Grande (default), 1.45 = Extra Grande
-    config_version: int = 3
+    config_version: int = 4
     cache_ttl_minutes: int = 30
     auto_refresh_minutes: int = 30
     only_when_poe2_focused: bool = False
     auto_detect_open_panels: bool = True
+    auto_scan_ritual_open: bool = True
     auto_scan_ritual_reroll: bool = True
     read_stack_sizes: bool = True
-    live_trade_for_rares: bool = True
-    interactive_price_check: bool = True
-    auto_price_on_ctrl_c: bool = True
+    live_trade_for_rares: bool = False
+    interactive_price_check: bool = False
+    auto_price_on_ctrl_c: bool = False
     divine_alert_sound: bool = True
     divine_alert_threshold: float = 1.0
     highlight_best_pick: bool = False
@@ -53,8 +54,7 @@ class OverlayConfig:
     def default_zones_for_resolution(cls, width: int = 1920, height: int = 1080) -> list[ScanZone]:
         """Compute proportional default zones for PoE 2 16:9 UI layouts.
 
-        Includes Ritual Favours (12x10), Inventory (12x5), Stash (12x12), and Stash Quad (24x24).
-        Stash presets default to disabled until enabled/calibrated by the user.
+        Ritual Favours (12x10) is enabled by default; Inventory and Stash zones remain optional.
         """
         ritual = ScanZone(
             name="Ritual Favours",
@@ -75,7 +75,7 @@ class OverlayConfig:
             height=int(round(height * 0.2438)),
             cols=12,
             rows=5,
-            enabled=True,
+            enabled=False,
             zone_type="inventory",
         )
         stash = ScanZone(
@@ -122,6 +122,7 @@ class OverlayConfig:
             "auto_refresh_minutes": self.auto_refresh_minutes,
             "only_when_poe2_focused": self.only_when_poe2_focused,
             "auto_detect_open_panels": self.auto_detect_open_panels,
+            "auto_scan_ritual_open": self.auto_scan_ritual_open,
             "auto_scan_ritual_reroll": self.auto_scan_ritual_reroll,
             "read_stack_sizes": self.read_stack_sizes,
             "live_trade_for_rares": self.live_trade_for_rares,
@@ -140,16 +141,27 @@ class OverlayConfig:
         min_ex = float(data.get("min_exalted_to_show", cls.min_exalted_to_show))
         opacity = float(data.get("badge_opacity", cls.badge_opacity))
         hover_hk = str(data.get("hover_hotkey", cls.hover_hotkey))
+        auto_ctrl_c = bool(data.get("auto_price_on_ctrl_c", cls.auto_price_on_ctrl_c))
+        highlight_top = bool(data.get("highlight_best_pick", cls.highlight_best_pick))
+        auto_open = bool(data.get("auto_scan_ritual_open", cls.auto_scan_ritual_open))
         # One-time migrations from earlier defaults
         if cfg_ver < 2:
             if abs(min_ex - 1.0) < 1e-6:
                 min_ex = 0.0
             if abs(opacity - 0.92) < 1e-6:
                 opacity = 0.96
-        if cfg_ver < 3 and hover_hk.strip().lower() == "f8":
-            hover_hk = "ctrl+c"
+        if cfg_ver < 4:
+            # v2.6.0 Ritual-only focus: disable Inventory & clipboard/unit-item hooks to avoid conflicts with other overlays
+            for z in zones:
+                if z.zone_type != "ritual":
+                    z.enabled = False
+            if hover_hk.strip().lower() in ("f8", "ctrl+c"):
+                hover_hk = ""
+            auto_ctrl_c = False
+            highlight_top = False
+            auto_open = True
         return cls(
-            config_version=3,
+            config_version=4,
             league=str(data.get("league", cls.league)),
             price_source=str(data.get("price_source", cls.price_source)),
             display_unit=str(data.get("display_unit", cls.display_unit)),
@@ -167,14 +179,15 @@ class OverlayConfig:
             auto_refresh_minutes=int(data.get("auto_refresh_minutes", cls.auto_refresh_minutes)),
             only_when_poe2_focused=bool(data.get("only_when_poe2_focused", cls.only_when_poe2_focused)),
             auto_detect_open_panels=bool(data.get("auto_detect_open_panels", cls.auto_detect_open_panels)),
+            auto_scan_ritual_open=auto_open,
             auto_scan_ritual_reroll=bool(data.get("auto_scan_ritual_reroll", cls.auto_scan_ritual_reroll)),
             read_stack_sizes=bool(data.get("read_stack_sizes", cls.read_stack_sizes)),
             live_trade_for_rares=bool(data.get("live_trade_for_rares", cls.live_trade_for_rares)),
             interactive_price_check=bool(data.get("interactive_price_check", cls.interactive_price_check)),
-            auto_price_on_ctrl_c=bool(data.get("auto_price_on_ctrl_c", cls.auto_price_on_ctrl_c)),
+            auto_price_on_ctrl_c=auto_ctrl_c,
             divine_alert_sound=bool(data.get("divine_alert_sound", cls.divine_alert_sound)),
             divine_alert_threshold=float(data.get("divine_alert_threshold", cls.divine_alert_threshold)),
-            highlight_best_pick=bool(data.get("highlight_best_pick", cls.highlight_best_pick)),
+            highlight_best_pick=highlight_top,
             zones=zones,
         )
 
