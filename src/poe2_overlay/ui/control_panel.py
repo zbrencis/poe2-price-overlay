@@ -41,12 +41,26 @@ from ..alerts import find_divine_jackpots, play_divine_chime
 from ..clipboard_parser import parse_poe2_clipboard, price_clipboard_item
 from ..config import OverlayConfig
 from ..defer_tracker import DeferredItem, DeferTracker
-from ..grid_detector import compute_zone_signature, is_panel_open, locate_grid_zone, refine_zone_grid
+from ..grid_detector import (
+    compute_zone_signature,
+    fast_roi_might_be_dark_panel,
+    is_panel_open,
+    is_stash_open_in_screen,
+    locate_grid_zone,
+    refine_zone_grid,
+)
 from ..hotkeys import GlobalHotkeyManager, SENTINEL_TEXT, is_native_ctrl_c, trigger_copy_and_read_clipboard
 from ..models import ClipboardPriceResult, DetectedItem, ScanZone, format_price, format_price_parts
 from ..pricing import PriceCatalog, PricingClient
 from ..scanner import GridItemScanner
-from ..screen_capture import capture_region_bgr, capture_screen_bgr, get_cursor_pos, get_primary_screen_size, is_poe2_foreground
+from ..screen_capture import (
+    capture_region_bgr,
+    capture_screen_bgr,
+    get_active_monitor_bounds,
+    get_cursor_pos,
+    get_primary_screen_size,
+    is_poe2_foreground,
+)
 from ..session_tracker import SessionLootTracker
 from ..trade_api import PoE2TradeClient
 from ..updater import UpdateInfo, check_for_update, download_installer, launch_silent_installer
@@ -279,6 +293,8 @@ class _GridScanThread(QThread):
         active_types: set[str] = set()
         ritual_sig = None
 
+        stash_open = is_stash_open_in_screen(self.screen_bgr)
+
         def _scan_pass(check_open_flag: bool) -> tuple[list[ScanZone], list[DetectedItem], set[str], object]:
             pass_zones: list[ScanZone] = []
             pass_dets: list[DetectedItem] = []
@@ -287,6 +303,8 @@ class _GridScanThread(QThread):
             vendor_candidates: list[tuple[ScanZone, list[DetectedItem], object]] = []
 
             for zone in self.zones:
+                if stash_open and zone.zone_type in ("ritual", "expedition"):
+                    continue
                 local_zone = ScanZone(
                     name=zone.name,
                     x=zone.x - self.ox,
@@ -306,7 +324,7 @@ class _GridScanThread(QThread):
                     check_open=check_open_flag,
                     read_stacks=self.read_stacks,
                     mark_best_pick=False,
-                    auto_locate=True,
+                    auto_locate=not self.silent_empty,
                 )
                 sig = compute_zone_signature(self.screen_bgr, rz) if (zone.zone_type in ("ritual", "expedition") and dets) else None
 
@@ -801,10 +819,10 @@ class ControlPanelWindow(QMainWindow):
         interval_ms = max(10, self.config.auto_refresh_minutes) * 60 * 1000
         self._price_refresh_timer.start(interval_ms)
 
-        # Lightweight Ritual watcher (auto-open, auto-reroll, auto-hide)
+        # Lightweight Ritual/Expedition watcher (~0.2ms idle ROI check every 1.1s)
         self._ritual_watcher = QTimer(self)
         self._ritual_watcher.timeout.connect(self._poll_ritual_reroll)
-        self._ritual_watcher.start(750)
+        self._ritual_watcher.start(1100)
 
     def _connect_hotkey_signals(self) -> None:
         self._sig_scan_press.connect(self._handle_scan_press)
@@ -1003,7 +1021,7 @@ class ControlPanelWindow(QMainWindow):
         return mapped
 
     def _poll_ritual_reroll(self) -> None:
-        """Watch Ritual Favours & Expedition: auto-scan on open, auto-rescan on Reroll, auto-hide on close."""
+        """Ultra-lightweight (~0.2ms idle) watcher for Ritual Favours & Expedition: auto-open, auto-reroll, auto-hide."""
         if self.scanner is None or self._scan_in_progress:
             return
         auto_types = {"ritual", "expedition"}
@@ -1023,34 +1041,48 @@ class ControlPanelWindow(QMainWindow):
         if not watched_zones:
             return
 
+        ox, oy, mon_w, mon_h = get_active_monitor_bounds()
+        mapped_watched = self._zones_for_capture(ox, oy, mon_w, mon_h, watched_zones)
+
+        # Grab ONLY the tight bounding box around Ritual/Expedition (never the full 2K/4K screen!)
+        pad = max(24, int(round(max(z.cell_width for z in mapped_watched) * 0.65)))
+        cap_x0 = max(ox, min(z.x for z in mapped_watched) - pad)
+        cap_y0 = max(oy, min(z.y for z in mapped_watched) - pad)
+        cap_x1 = min(ox + mon_w, max(z.x + z.width for z in mapped_watched) + pad)
+        cap_y1 = min(oy + mon_h, max(z.y + z.height for z in mapped_watched) + pad)
+        cap_w = cap_x1 - cap_x0
+        cap_h = cap_y1 - cap_y0
+        if cap_w < 100 or cap_h < 100:
+            return
+
         try:
             if self.overlay.has_scan_results:
                 with self.overlay.excluded_from_capture():
-                    screen_bgr, ox, oy = capture_screen_bgr()
+                    roi_bgr = capture_region_bgr(cap_x0, cap_y0, cap_w, cap_h)
             else:
-                screen_bgr, ox, oy = capture_screen_bgr()
+                roi_bgr = capture_region_bgr(cap_x0, cap_y0, cap_w, cap_h)
         except Exception:
             return
 
-        cap_h, cap_w = screen_bgr.shape[:2]
-        mapped_watched = self._zones_for_capture(ox, oy, cap_w, cap_h, watched_zones)
+        # Fast ~0.1ms pre-check: reject bright gameplay immediately with near-0% CPU
         open_refined: Optional[ScanZone] = None
-        for wz in mapped_watched:
-            local = ScanZone(
-                name=wz.name,
-                x=wz.x - ox,
-                y=wz.y - oy,
-                width=wz.width,
-                height=wz.height,
-                cols=wz.cols,
-                rows=wz.rows,
-                enabled=True,
-                zone_type=wz.zone_type,
-            )
-            refined, is_open = locate_grid_zone(screen_bgr, local)
-            if is_open:
-                open_refined = refined
-                break
+        if fast_roi_might_be_dark_panel(roi_bgr):
+            for wz in mapped_watched:
+                local = ScanZone(
+                    name=wz.name,
+                    x=wz.x - cap_x0,
+                    y=wz.y - cap_y0,
+                    width=wz.width,
+                    height=wz.height,
+                    cols=wz.cols,
+                    rows=wz.rows,
+                    enabled=True,
+                    zone_type=wz.zone_type,
+                )
+                refined = refine_zone_grid(roi_bgr, local)
+                if is_panel_open(roi_bgr, refined):
+                    open_refined = refined
+                    break
 
         if open_refined is None:
             self._ritual_was_open = False
@@ -1066,7 +1098,7 @@ class ControlPanelWindow(QMainWindow):
             return
 
         self._ritual_closed_streak = 0
-        sig = compute_zone_signature(screen_bgr, open_refined)
+        sig = compute_zone_signature(roi_bgr, open_refined)
 
         # Case 1: Ritual or Expedition just opened -> auto-scan without pressing F7!
         if not self._ritual_was_open:

@@ -128,14 +128,57 @@ def is_panel_open(screen_bgr: np.ndarray, zone: ScanZone) -> bool:
     return ok
 
 
+def fast_roi_might_be_dark_panel(roi_bgr: np.ndarray) -> bool:
+    """Ultra-fast (~0.1ms) pre-check before running Sobel/refinement in background polling.
+
+    Samples 1/64 of pixels to reject bright gameplay/hideout terrain with ~0% CPU.
+    """
+    if roi_bgr.size == 0 or roi_bgr.shape[0] < 32 or roi_bgr.shape[1] < 32:
+        return False
+    sub = roi_bgr[::8, ::8]
+    # Fast approximate luminance (B+G+R)/3 without full cvtColor
+    lum = sub.mean(axis=2)
+    p30 = float(np.percentile(lum, 30))
+    p60 = float(np.percentile(lum, 60))
+    return p30 <= 58.0 and p60 <= 108.0
+
+
+def is_stash_open_in_screen(screen_bgr: np.ndarray) -> bool:
+    """Return True if the PoE 2 Stash (12x12 or 24x24) is currently open on the far-left edge."""
+    H, W = screen_bgr.shape[:2]
+    ui_h = min(float(H), float(W) * (9.0 / 16.0))
+    ui_w = ui_h * (16.0 / 9.0)
+    x_off = (float(W) - ui_w) * 0.5
+    y_off = (float(H) - ui_h) * 0.5
+
+    sx = max(0, int(round(x_off + ui_w * 0.0095)))
+    sy = max(0, int(round(y_off + ui_h * 0.1450)))
+    sw = int(round(ui_w * 0.3290))
+    sh = int(round(ui_h * 0.5850))
+    if sx + sw > W or sy + sh > H:
+        return False
+    if not fast_roi_might_be_dark_panel(screen_bgr[sy : sy + sh, sx : sx + sw]):
+        return False
+
+    for cols, rows, zt in ((12, 12, "stash"), (24, 24, "stash_quad")):
+        z = ScanZone(name="Stash", x=sx, y=sy, width=sw, height=sh, cols=cols, rows=rows, enabled=True, zone_type=zt)
+        rz = refine_zone_grid(screen_bgr, z)
+        if is_panel_open(screen_bgr, rz):
+            return True
+    return False
+
+
 def locate_grid_zone(screen_bgr: np.ndarray, zone: ScanZone) -> tuple[ScanZone, bool]:
-    """Locate and snap a PoE 2 grid panel anywhere in its expected screen half.
+    """Locate and snap a PoE 2 grid panel inside its valid screen region.
 
     Fast path (~2ms): refines `zone` near its current coordinates and checks `is_panel_open`.
-    Fallback (~5ms): if the panel is shifted (e.g. 2K/4K, 21:9 ultrawide, 16:10, Expedition
-    vendor offset, or stale calibration), scans the relevant screen region at normalized
-    540p scale using vectorized Sobel comb correlation and snaps to exact full-res borders.
+    Fallback (~40ms, used on manual F7): scans the valid region for `zone.zone_type` at normalized
+    540p scale. Ritual and Expedition are strictly prevented from matching the far-left Stash panel.
     """
+    # Never misidentify an open Stash (or its tab list) as Ritual or Expedition
+    if zone.zone_type in ("ritual", "expedition") and is_stash_open_in_screen(screen_bgr):
+        return zone, False
+
     refined = refine_zone_grid(screen_bgr, zone)
     if is_panel_open(screen_bgr, refined):
         return refined, True
@@ -144,10 +187,19 @@ def locate_grid_zone(screen_bgr: np.ndarray, zone: ScanZone) -> tuple[ScanZone, 
     if H < 300 or W < 400:
         return refined, False
 
-    # Choose search window by zone_type
-    if zone.zone_type in ("ritual", "expedition", "stash", "stash_quad"):
-        sx0, sx1 = 0, int(round(W * 0.72))
-        sy0, sy1 = int(round(H * 0.04)), int(round(H * 0.92))
+    ui_h = min(float(H), float(W) * (9.0 / 16.0))
+    ui_w = ui_h * (16.0 / 9.0)
+    x_off = (float(W) - ui_w) * 0.5
+
+    # Choose search window strictly by zone_type so Ritual/Expedition NEVER slide onto Stash (x ~ 0.01*W)
+    if zone.zone_type in ("ritual", "expedition"):
+        sx0 = max(0, int(round(x_off + ui_w * 0.08)))
+        sx1 = min(W, int(round(x_off + ui_w * 0.62)))
+        sy0, sy1 = int(round(H * 0.08)), int(round(H * 0.90))
+    elif zone.zone_type in ("stash", "stash_quad"):
+        sx0 = max(0, int(round(x_off)))
+        sx1 = min(W, int(round(x_off + ui_w * 0.42)))
+        sy0, sy1 = int(round(H * 0.05)), int(round(H * 0.88))
     elif zone.zone_type == "inventory":
         sx0, sx1 = int(round(W * 0.42)), W
         sy0, sy1 = int(round(H * 0.35)), int(round(H * 0.96))

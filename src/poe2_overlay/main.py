@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
+
+# Keep background CV/BLAS work lightweight so it never causes CPU spikes or game stutter
+for _env_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_var, "2")
 
 from .config import OverlayConfig
 
@@ -91,6 +96,13 @@ def _run_headless_image_test(args: argparse.Namespace) -> int:
 
 
 def _run_gui() -> int:
+    try:
+        import cv2
+
+        cv2.setNumThreads(2)
+    except Exception:
+        pass
+
     from PyQt6.QtWidgets import QApplication
 
     from .screen_capture import get_primary_screen_size

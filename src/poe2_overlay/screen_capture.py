@@ -65,6 +65,21 @@ def get_active_monitor_index() -> int:
     return 1
 
 
+def get_active_monitor_bounds() -> tuple[int, int, int, int]:
+    """Return (left, top, width, height) of the monitor containing PoE 2 without grabbing pixels."""
+    try:
+        import mss
+
+        idx = get_active_monitor_index()
+        with mss.mss() as sct:
+            if idx < 1 or idx >= len(sct.monitors):
+                idx = 1
+            mon = sct.monitors[idx]
+            return int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"])
+    except Exception:
+        return (0, 0, 1920, 1080)
+
+
 def get_primary_screen_size() -> tuple[int, int]:
     """Return (width, height) of the primary monitor."""
     try:

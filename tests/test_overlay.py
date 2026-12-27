@@ -974,4 +974,27 @@ def test_soft_divine_chime_wav_is_valid_and_quiet() -> None:
     assert cfg2.divine_alert_volume == pytest.approx(0.22)
 
 
+def test_stash_open_never_triggers_ritual_or_expedition() -> None:
+    from poe2_overlay.grid_detector import fast_roi_might_be_dark_panel, is_stash_open_in_screen, locate_grid_zone
+
+    W, H = 2560, 1440
+    zones = OverlayConfig.default_zones_for_resolution(W, H)
+    stash = next(z for z in zones if z.zone_type == "stash")
+    ritual = next(z for z in zones if z.zone_type == "ritual")
+    expedition = next(z for z in zones if z.zone_type == "expedition")
+
+    cell = stash.height / float(stash.rows)
+    screen = _draw_synthetic_poe2_grid(W, H, stash.x, stash.y, stash.cols, stash.rows, cell)
+
+    assert is_stash_open_in_screen(screen) is True
+    _, ritual_open = locate_grid_zone(screen, ritual)
+    _, exp_open = locate_grid_zone(screen, expedition)
+    assert ritual_open is False
+    assert exp_open is False
+
+    # Bright gameplay background must be rejected immediately by fast pre-check
+    bright = np.full((300, 300, 3), 120, dtype=np.uint8)
+    assert fast_roi_might_be_dark_panel(bright) is False
+
+
 
