@@ -140,15 +140,20 @@ class PriceOverlayWindow(QWidget):
         self._pulse_timer = QTimer(self)
         self._pulse_timer.timeout.connect(self._on_pulse_tick)
 
+    @staticmethod
+    def _non_fullscreen_rect(geo: QRect) -> QRect:
+        """Subtract 1px from bottom so Windows Explorer never classifies the overlay as fullscreen and hides the taskbar."""
+        return QRect(geo.x(), geo.y(), geo.width(), max(100, geo.height() - 1))
+
     def _sync_screen_geometry(self) -> None:
         if getattr(self, "_target_screen_geo", None) is not None:
-            self.setGeometry(self._target_screen_geo)
+            self.setGeometry(self._non_fullscreen_rect(self._target_screen_geo))
             return
         screen = QApplication.primaryScreen()
         if screen is not None:
-            self.setGeometry(screen.geometry())
+            self.setGeometry(self._non_fullscreen_rect(screen.geometry()))
         else:
-            self.setGeometry(0, 0, 1920, 1080)
+            self.setGeometry(0, 0, 1920, 1079)
 
     def sync_to_screen_rect(self, phys_x: int, phys_y: int, phys_w: int, phys_h: int) -> None:
         """Align overlay window to the monitor matching physical capture rectangle (multi-monitor support)."""
@@ -169,8 +174,9 @@ class PriceOverlayWindow(QWidget):
             scr = QApplication.primaryScreen()
             chosen = scr.geometry() if scr is not None else QRect(0, 0, 1920, 1080)
         self._target_screen_geo = chosen
-        if self.geometry() != chosen:
-            self.setGeometry(chosen)
+        target = self._non_fullscreen_rect(chosen)
+        if self.geometry() != target:
+            self.setGeometry(target)
 
     def _dpr(self) -> float:
         dpr = float(self.devicePixelRatioF())
@@ -291,17 +297,31 @@ class PriceOverlayWindow(QWidget):
         self.update()
         self._jackpot_timer.start(duration_ms)
 
+    def _hide_if_empty(self) -> None:
+        """Hide the transparent overlay window completely when nothing is drawn so it never interferes with desktop/taskbar."""
+        has_anything = (
+            self._visible_badges
+            or (self._hover_result is not None)
+            or bool(self._jackpot_banner)
+            or bool(self._status_toast)
+        )
+        if not has_anything and self.isVisible():
+            self.hide()
+
     def _clear_toast(self) -> None:
         self._status_toast = ""
         self.update()
+        self._hide_if_empty()
 
     def _clear_jackpot(self) -> None:
         self._jackpot_banner = ""
         self.update()
+        self._hide_if_empty()
 
     def clear_hover_result(self) -> None:
         self._hover_result = None
         self.update()
+        self._hide_if_empty()
 
     def clear_scan_results(self) -> None:
         self._zones = []
@@ -314,6 +334,7 @@ class PriceOverlayWindow(QWidget):
         self._visible_badges = False
         self._pulse_timer.stop()
         self.update()
+        self._hide_if_empty()
 
     def clear_all(self) -> None:
         self._zones = []
@@ -325,9 +346,11 @@ class PriceOverlayWindow(QWidget):
         self._hidden_count = 0
         self._hover_result = None
         self._jackpot_banner = ""
+        self._status_toast = ""
         self._visible_badges = False
         self._pulse_timer.stop()
         self.update()
+        self._hide_if_empty()
 
     @property
     def has_scan_results(self) -> bool:
