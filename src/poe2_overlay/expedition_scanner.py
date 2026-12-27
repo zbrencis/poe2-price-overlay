@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import difflib
 import json
 import logging
@@ -33,8 +34,9 @@ _IGNORE_PREFIXES = (
 )
 
 _WINDOWS_OCR_PS = r"""
-param([string]$ImgPath)
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ImgPath = $env:POE2_OCR_IMG
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
@@ -61,7 +63,10 @@ try {
     $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
     $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
     if ($null -eq $ocr) {
-        $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US'))
+        $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+        if ($langs -and $langs.Count -gt 0) {
+            $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langs[0])
+        }
     }
     if ($null -eq $ocr) {
         Write-Output '[]'
@@ -97,6 +102,8 @@ try {
     $stream.Dispose()
 }
 """
+
+_WINDOWS_OCR_B64 = base64.b64encode(_WINDOWS_OCR_PS.encode("utf-16-le")).decode("ascii")
 
 
 def expedition_book_rect(width: int, height: int) -> tuple[int, int, int, int]:
@@ -148,8 +155,8 @@ def _prepare_ocr_crop(book_bgr: np.ndarray) -> tuple[np.ndarray, float, int]:
     Returns (enhanced_bgr, scale_factor, x_crop_offset).
     """
     bh, bw = book_bgr.shape[:2]
-    # Skip the left rune-icon strip (first ~24% of the book width) so OCR sees clean item text
-    x_crop = int(round(bw * 0.24))
+    # Skip the left rune-icon columns (first ~38% of book width) so OCR sees clean right-aligned item text
+    x_crop = int(round(bw * 0.38))
     text_roi = book_bgr[:, x_crop:]
 
     gray = cv2.cvtColor(text_roi, cv2.COLOR_BGR2GRAY)
@@ -178,6 +185,8 @@ def _ocr_lines_windows(img_bgr: np.ndarray) -> list[tuple[str, int, int, int, in
         os.close(fd)
         cv2.imwrite(tmp_path, img_bgr)
 
+        env = os.environ.copy()
+        env["POE2_OCR_IMG"] = tmp_path
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run(
             [
@@ -186,18 +195,21 @@ def _ocr_lines_windows(img_bgr: np.ndarray) -> list[tuple[str, int, int, int, in
                 "-NonInteractive",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-Command",
-                _WINDOWS_OCR_PS,
-                "-ImgPath",
-                tmp_path,
+                "-EncodedCommand",
+                _WINDOWS_OCR_B64,
             ],
             capture_output=True,
             text=True,
-            timeout=6.0,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8.0,
+            env=env,
             creationflags=creationflags,
         )
         raw = (proc.stdout or "").strip()
         if not raw:
+            if proc.stderr:
+                logger.warning("Windows OCR stderr: %s", proc.stderr.strip()[:300])
             return []
         data = json.loads(raw)
         if isinstance(data, dict):
@@ -209,7 +221,7 @@ def _ocr_lines_windows(img_bgr: np.ndarray) -> list[tuple[str, int, int, int, in
                 lines.append((txt, int(row["x"]), int(row["y"]), int(row["w"]), int(row["h"])))
         return lines
     except Exception as exc:
-        logger.debug("Windows OCR failed: %s", exc)
+        logger.warning("Windows OCR failed: %s", exc)
         return []
     finally:
         if tmp_path:

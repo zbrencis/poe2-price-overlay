@@ -56,6 +56,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Verify native Windows OCR on synthetic Expedition parchment
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python -c "
+          import cv2, numpy as np
+          from poe2_overlay.expedition_scanner import _ocr_lines_windows, parse_expedition_row_text
+          img = np.full((240, 620, 3), (235, 240, 245), dtype=np.uint8)
+          cv2.putText(img, '1x Greater Chaos Orb', (20, 90), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 20, 20), 2, cv2.LINE_AA)
+          cv2.putText(img, '3x Gemcutter Prism', (20, 170), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 20, 20), 2, cv2.LINE_AA)
+          lines = _ocr_lines_windows(img)
+          print('Windows OCR lines:', lines)
+          parsed = [parse_expedition_row_text(t) for t, *_ in lines]
+          print('Parsed:', parsed)
+          assert any(p and p[0] == 1 and 'chaos' in p[1].lower() for p in parsed), f'OCR failed: {lines}'
+          "
+
       - name: Build PoE2PriceOverlay.exe with PyInstaller
         shell: pwsh
         run: |
