@@ -141,11 +141,36 @@ class PriceOverlayWindow(QWidget):
         self._pulse_timer.timeout.connect(self._on_pulse_tick)
 
     def _sync_screen_geometry(self) -> None:
+        if getattr(self, "_target_screen_geo", None) is not None:
+            self.setGeometry(self._target_screen_geo)
+            return
         screen = QApplication.primaryScreen()
         if screen is not None:
             self.setGeometry(screen.geometry())
         else:
             self.setGeometry(0, 0, 1920, 1080)
+
+    def sync_to_screen_rect(self, phys_x: int, phys_y: int, phys_w: int, phys_h: int) -> None:
+        """Align overlay window to the monitor matching physical capture rectangle (multi-monitor support)."""
+        cx = phys_x + phys_w // 2
+        cy = phys_y + phys_h // 2
+        chosen = None
+        for scr in QApplication.screens():
+            g = scr.geometry()
+            dpr = float(scr.devicePixelRatio()) or 1.0
+            gx0 = int(round(g.x() * dpr))
+            gy0 = int(round(g.y() * dpr))
+            gx1 = gx0 + int(round(g.width() * dpr))
+            gy1 = gy0 + int(round(g.height() * dpr))
+            if gx0 <= cx < gx1 and gy0 <= cy < gy1:
+                chosen = g
+                break
+        if chosen is None:
+            scr = QApplication.primaryScreen()
+            chosen = scr.geometry() if scr is not None else QRect(0, 0, 1920, 1080)
+        self._target_screen_geo = chosen
+        if self.geometry() != chosen:
+            self.setGeometry(chosen)
 
     def _dpr(self) -> float:
         dpr = float(self.devicePixelRatioF())

@@ -949,3 +949,29 @@ def test_config_auto_rescales_when_resolution_changes(tmp_path: Path) -> None:
     assert abs(ritual_uw.cell_width - ritual_uw.cell_height) <= 1.5
 
 
+def test_soft_divine_chime_wav_is_valid_and_quiet() -> None:
+    import io
+    import struct
+    import wave
+
+    from poe2_overlay.alerts import _build_soft_chime_wav
+
+    wav_bytes = _build_soft_chime_wav(volume=0.16)
+    assert wav_bytes.startswith(b"RIFF")
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 22050
+        frames = wf.readframes(wf.getnframes())
+    samples = struct.unpack(f"<{len(frames) // 2}h", frames)
+    peak = max(abs(s) for s in samples)
+    # Soft chime must be clearly audible (> 2000) but never harsh/full-volume (< 7000 out of 32767)
+    assert 2000 < peak < 7000
+
+    cfg = OverlayConfig.from_dict({"divine_alert_volume": 0.99})
+    assert cfg.divine_alert_volume == pytest.approx(0.45)
+    cfg2 = OverlayConfig.from_dict({"divine_alert_volume": 0.22})
+    assert cfg2.divine_alert_volume == pytest.approx(0.22)
+
+
+

@@ -9,6 +9,62 @@ from typing import Optional
 import numpy as np
 
 
+def get_poe2_window_rect() -> Optional[tuple[int, int, int, int]]:
+    """Return (left, top, right, bottom) of the active or visible Path of Exile 2 window on Windows."""
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        def _title_of(hwnd: int) -> str:
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            return buf.value.lower()
+
+        hwnd = user32.GetForegroundWindow()
+        if hwnd and ("path of exile 2" in _title_of(hwnd) or "path of exile" in _title_of(hwnd)):
+            rc = RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rc)) and (rc.right - rc.left) > 200:
+                return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def get_active_monitor_index() -> int:
+    """Return 1-based mss monitor index containing the PoE 2 window (defaults to primary monitor 1)."""
+    try:
+        import mss
+
+        rect = get_poe2_window_rect()
+        if rect is None:
+            return 1
+        cx = (rect[0] + rect[2]) // 2
+        cy = (rect[1] + rect[3]) // 2
+        with mss.mss() as sct:
+            for idx in range(1, len(sct.monitors)):
+                mon = sct.monitors[idx]
+                if (
+                    mon["left"] <= cx < mon["left"] + mon["width"]
+                    and mon["top"] <= cy < mon["top"] + mon["height"]
+                ):
+                    return idx
+    except Exception:
+        pass
+    return 1
+
+
 def get_primary_screen_size() -> tuple[int, int]:
     """Return (width, height) of the primary monitor."""
     try:
@@ -21,12 +77,15 @@ def get_primary_screen_size() -> tuple[int, int]:
         return (1920, 1080)
 
 
-def capture_screen_bgr(monitor_index: int = 1) -> tuple[np.ndarray, int, int]:
-    """Capture the screen into a BGR numpy array plus (offset_x, offset_y)."""
+def capture_screen_bgr(monitor_index: Optional[int] = None) -> tuple[np.ndarray, int, int]:
+    """Capture the target monitor (auto-detecting PoE 2's monitor when None) into BGR + (offset_x, offset_y)."""
     import mss
 
+    idx = get_active_monitor_index() if monitor_index is None else int(monitor_index)
     with mss.mss() as sct:
-        mon = sct.monitors[monitor_index]
+        if idx < 1 or idx >= len(sct.monitors):
+            idx = 1
+        mon = sct.monitors[idx]
         raw = sct.grab(mon)
         bgra = np.array(raw, dtype=np.uint8)
         bgr = bgra[:, :, :3].copy()

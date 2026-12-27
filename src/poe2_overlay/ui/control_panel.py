@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSlider,
     QSystemTrayIcon,
     QTabWidget,
     QVBoxLayout,
@@ -429,7 +430,11 @@ class ControlPanelWindow(QMainWindow):
         self._ritual_was_open: bool = False
         self._ritual_manually_hidden: bool = False
         self._last_alerted_jackpot: str = ""
+        self._last_alerted_jackpot_set: frozenset[str] = frozenset()
+        self._last_alerted_jackpot_at: float = 0.0
         self._suppress_clipboard_until: float = 0.0
+        self._force_quit: bool = False
+        self._tray_hint_shown: bool = False
 
         self.currency_icons = CurrencyIconCache()
         self.overlay = PriceOverlayWindow(
@@ -443,9 +448,9 @@ class ControlPanelWindow(QMainWindow):
         self.price_popup = PriceCheckPopup(self.trade_client, icon_cache=self.currency_icons)
         self.price_popup.trade_url_changed.connect(self._set_last_trade_url)
 
-        self.setWindowTitle(f"PoE 2 Ritual Overlay v{__version__}")
+        self.setWindowTitle(f"PoE 2 Price Overlay v{__version__}")
         self.setWindowIcon(_make_tray_icon())
-        self.setMinimumWidth(510)
+        self.setMinimumWidth(445)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self._build_ui()
@@ -463,10 +468,10 @@ class ControlPanelWindow(QMainWindow):
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
-        layout.setSpacing(9)
+        layout.setSpacing(8)
 
         head_row = QHBoxLayout()
-        title = QLabel(f"Path of Exile 2 — Ritual Overlay v{__version__}")
+        title = QLabel(f"PoE 2 Price Overlay v{__version__}")
         title.setStyleSheet("font-size: 15px; font-weight: 700; color: #F3D287;")
         head_row.addWidget(title)
         head_row.addStretch(1)
@@ -509,13 +514,13 @@ class ControlPanelWindow(QMainWindow):
         layout.addWidget(self.status_label)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_general_tab(), "Ritual y Atajos")
-        self.tabs.addTab(self._build_zones_tab(), "Zonas y Calibración")
-        self.tabs.addTab(self._build_session_tab(), "Defer y Sesión")
+        self.tabs.addTab(self._build_general_tab(), "Principal")
+        self.tabs.addTab(self._build_session_tab(), "Sesión y Defer")
+        self.tabs.addTab(self._build_zones_tab(), "Avanzado")
         layout.addWidget(self.tabs)
 
         foot = QHBoxLayout()
-        self.scan_now_btn = QPushButton(f"Escanear Ritual ({self.config.scan_hotkey.upper()})")
+        self.scan_now_btn = QPushButton(f"Escanear ({self.config.scan_hotkey.upper()})")
         self.scan_now_btn.setObjectName("primaryBtn")
         self.scan_now_btn.clicked.connect(self.trigger_grid_scan)
         foot.addWidget(self.scan_now_btn)
@@ -523,57 +528,36 @@ class ControlPanelWindow(QMainWindow):
         clear_btn = QPushButton("Ocultar (ESC)")
         clear_btn.clicked.connect(self.overlay.clear_all)
         foot.addWidget(clear_btn)
-
-        trade_btn = QPushButton("Abrir PoE 2 Trade")
-        trade_btn.clicked.connect(self._open_trade_site)
-        foot.addWidget(trade_btn)
         layout.addLayout(foot)
 
     def _build_general_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setSpacing(10)
 
-        econ_box = QGroupBox("Economía y Filtro Rápido")
+        econ_box = QGroupBox("Economía y Vista")
         econ_form = QFormLayout(econ_box)
 
+        league_row = QHBoxLayout()
         self.league_combo = QComboBox()
         self.league_combo.addItem(self.config.league)
         self.league_combo.currentTextChanged.connect(self._on_settings_changed)
-        econ_form.addRow("Liga:", self.league_combo)
+        league_row.addWidget(self.league_combo, 1)
 
-        self.source_combo = QComboBox()
-        self.source_combo.addItems(["poe.ninja", "poe2scout"])
-        self.source_combo.setCurrentText(self.config.price_source)
-        self.source_combo.currentTextChanged.connect(self._on_settings_changed)
-        econ_form.addRow("Fuente:", self.source_combo)
-
-        self.unit_combo = QComboBox()
-        self.unit_combo.addItem("Automático (Exalted / Divine)", "auto")
-        self.unit_combo.addItem("Solo Exalted", "exalted")
-        self.unit_combo.addItem("Solo Divine", "divine")
-        idx = self.unit_combo.findData(self.config.display_unit)
-        if idx >= 0:
-            self.unit_combo.setCurrentIndex(idx)
-        self.unit_combo.currentIndexChanged.connect(self._on_settings_changed)
-        econ_form.addRow("Moneda:", self.unit_combo)
+        self.refresh_btn = QPushButton("↻ Precios")
+        self.refresh_btn.setToolTip("Actualizar precios ahora")
+        self.refresh_btn.clicked.connect(lambda: self.refresh_prices(force=True))
+        league_row.addWidget(self.refresh_btn)
+        econ_form.addRow("Liga:", league_row)
 
         self.quick_filter_combo = QComboBox()
         self.quick_filter_combo.addItem("Todo (≥ 0 Ex)", 0.0)
-        self.quick_filter_combo.addItem("Apagar basura (≥ 5 Ex)", 5.0)
-        self.quick_filter_combo.addItem("Solo buenos (≥ 20 Ex)", 20.0)
-        self.quick_filter_combo.addItem("Solo muy buenos (≥ 50 Ex)", 50.0)
+        self.quick_filter_combo.addItem("Sin basura (≥ 5 Ex)", 5.0)
+        self.quick_filter_combo.addItem("Buenos (≥ 20 Ex)", 20.0)
+        self.quick_filter_combo.addItem("Muy buenos (≥ 50 Ex)", 50.0)
         self.quick_filter_combo.addItem("Solo Divines (≥ 1 Div)", -1.0)
-        self.quick_filter_combo.addItem("Personalizado (Ex)", None)
         self.quick_filter_combo.currentIndexChanged.connect(self._on_quick_filter_changed)
-        econ_form.addRow("Filtro rápido (F6):", self.quick_filter_combo)
-
-        self.min_ex_spin = QDoubleSpinBox()
-        self.min_ex_spin.setRange(0.0, 10000.0)
-        self.min_ex_spin.setSingleStep(1.0)
-        self.min_ex_spin.setSuffix(" ex")
-        self.min_ex_spin.setValue(max(0.0, self.config.min_exalted_to_show))
-        self.min_ex_spin.valueChanged.connect(self._on_settings_changed)
-        econ_form.addRow("Precio mínimo:", self.min_ex_spin)
+        econ_form.addRow("Filtro (F6):", self.quick_filter_combo)
         self._sync_filter_controls()
 
         self.badge_scale_combo = QComboBox()
@@ -587,129 +571,138 @@ class ControlPanelWindow(QMainWindow):
                 break
         self.badge_scale_combo.setCurrentIndex(best_idx)
         self.badge_scale_combo.currentIndexChanged.connect(self._on_settings_changed)
-        econ_form.addRow("Tamaño etiquetas:", self.badge_scale_combo)
-
-        self.refresh_btn = QPushButton("Actualizar precios ahora")
-        self.refresh_btn.clicked.connect(lambda: self.refresh_prices(force=True))
-        econ_form.addRow(self.refresh_btn)
+        econ_form.addRow("Etiquetas:", self.badge_scale_combo)
         lay.addWidget(econ_box)
 
-        hk_box = QGroupBox("Ritual y Atajos")
-        hk_form = QFormLayout(hk_box)
+        auto_box = QGroupBox("Automático y Alertas")
+        auto_lay = QVBoxLayout(auto_box)
+        auto_lay.setSpacing(7)
 
-        self.scan_key_edit = QLineEdit(self.config.scan_hotkey)
-        self.scan_key_edit.editingFinished.connect(self._on_hotkeys_changed)
-        hk_form.addRow("Escanear / ocultar Ritual:", self.scan_key_edit)
-
-        self.filter_key_edit = QLineEdit(self.config.filter_hotkey)
-        self.filter_key_edit.setPlaceholderText("f6 (cambia Todo / ≥5 Ex / ≥20 Ex / ≥1 Div)")
-        self.filter_key_edit.editingFinished.connect(self._on_hotkeys_changed)
-        hk_form.addRow("Filtro rápido (ciclar):", self.filter_key_edit)
-
-        self.hover_key_edit = QLineEdit(self.config.hover_hotkey)
-        self.hover_key_edit.setPlaceholderText("Vacío = desactivado (sin conflicto con otros overlays)")
-        self.hover_key_edit.editingFinished.connect(self._on_hotkeys_changed)
-        hk_form.addRow("Ítem individual (opcional):", self.hover_key_edit)
-
-        self.ritual_open_cb = QCheckBox("Auto-escanear automáticamente al abrir Ritual / Expedición (sin pulsar F7)")
+        self.ritual_open_cb = QCheckBox("Auto-escanear Ritual y Expedición (al abrir y al hacer Reroll)")
         self.ritual_open_cb.setChecked(self.config.auto_scan_ritual_open)
         self.ritual_open_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.ritual_open_cb)
+        auto_lay.addWidget(self.ritual_open_cb)
 
-        self.ritual_reroll_cb = QCheckBox("Auto-reescanear al dar Reroll en Ritual / Expedición")
-        self.ritual_reroll_cb.setChecked(self.config.auto_scan_ritual_reroll)
-        self.ritual_reroll_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.ritual_reroll_cb)
-
-        self.reroll_guard_cb = QCheckBox("Protección anti-Reroll (⚠ NO REROLL + DEFER ✓ en ítems ≥ 1 Divine)")
+        self.reroll_guard_cb = QCheckBox("Protección anti-Reroll y Defer Tracker (ítems ≥ 1 Divine)")
         self.reroll_guard_cb.setChecked(self.config.reroll_guard_enabled)
         self.reroll_guard_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.reroll_guard_cb)
+        auto_lay.addWidget(self.reroll_guard_cb)
 
-        self.defer_tracker_cb = QCheckBox("Recordatorio automático de ítems diferidos (Defer Tracker)")
-        self.defer_tracker_cb.setChecked(self.config.defer_tracker_enabled)
-        self.defer_tracker_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.defer_tracker_cb)
-
-        self.divine_alert_cb = QCheckBox("Sonido suave de alerta cuando aparece un ítem ≥ 1 Divine")
+        snd_row = QHBoxLayout()
+        self.divine_alert_cb = QCheckBox("Sonido suave (≥ 1 Div)")
         self.divine_alert_cb.setChecked(self.config.divine_alert_sound)
         self.divine_alert_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.divine_alert_cb)
+        snd_row.addWidget(self.divine_alert_cb)
 
-        self.stacks_cb = QCheckBox("Leer tamaños de stack automáticamente (×20, ×10...)")
-        self.stacks_cb.setChecked(self.config.read_stack_sizes)
-        self.stacks_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.stacks_cb)
+        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider.setRange(4, 40)
+        self.volume_slider.setValue(int(round(self.config.divine_alert_volume * 100)))
+        self.volume_slider.setMaximumWidth(86)
+        self.volume_slider.setToolTip("Volumen del sonido suave")
+        self.volume_slider.valueChanged.connect(self._on_volume_changed)
+        snd_row.addWidget(self.volume_slider)
 
-        self.auto_panel_cb = QCheckBox("Auto-detectar paneles abiertos (ignora zonas cerradas)")
-        self.auto_panel_cb.setChecked(self.config.auto_detect_open_panels)
-        self.auto_panel_cb.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.auto_panel_cb)
+        test_snd_btn = QPushButton("♪")
+        test_snd_btn.setMaximumWidth(34)
+        test_snd_btn.setToolTip("Escuchar el sonido suave de alerta")
+        test_snd_btn.clicked.connect(lambda: play_divine_chime(volume=self.config.divine_alert_volume))
+        snd_row.addWidget(test_snd_btn)
+        auto_lay.addLayout(snd_row)
+        lay.addWidget(auto_box)
 
-        self.hold_checkbox = QCheckBox("Mantener pulsado F7 para ver (ocultar al soltar)")
-        self.hold_checkbox.setChecked(self.config.hold_to_show)
-        self.hold_checkbox.stateChanged.connect(self._on_hotkeys_changed)
-        hk_form.addRow(self.hold_checkbox)
+        hk_box = QGroupBox("Atajos")
+        hk_row = QHBoxLayout(hk_box)
+        hk_row.addWidget(QLabel("Escanear:"))
+        self.scan_key_edit = QLineEdit(self.config.scan_hotkey)
+        self.scan_key_edit.setMaximumWidth(64)
+        self.scan_key_edit.editingFinished.connect(self._on_hotkeys_changed)
+        hk_row.addWidget(self.scan_key_edit)
 
-        self.poe_only_checkbox = QCheckBox("Solo activar atajos cuando PoE 2 esté en primer plano")
-        self.poe_only_checkbox.setChecked(self.config.only_when_poe2_focused)
-        self.poe_only_checkbox.stateChanged.connect(self._on_settings_changed)
-        hk_form.addRow(self.poe_only_checkbox)
+        hk_row.addSpacing(8)
+        hk_row.addWidget(QLabel("Filtro:"))
+        self.filter_key_edit = QLineEdit(self.config.filter_hotkey)
+        self.filter_key_edit.setMaximumWidth(64)
+        self.filter_key_edit.editingFinished.connect(self._on_hotkeys_changed)
+        hk_row.addWidget(self.filter_key_edit)
 
+        hk_row.addStretch(1)
+        esc_lbl = QLabel("Ocultar: ESC")
+        esc_lbl.setStyleSheet("color: #9CA3AF;")
+        hk_row.addWidget(esc_lbl)
         lay.addWidget(hk_box)
+
+        lay.addStretch(1)
         return w
 
     def _build_zones_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setSpacing(8)
 
-        info = QLabel(
-            "Activa las zonas que quieras escanear. Con la auto-detección activa, "
-            "las ventanas cerradas se omiten automáticamente sin consumir tiempo."
-        )
-        info.setWordWrap(True)
-        info.setStyleSheet("color: #9CA3AF;")
-        lay.addWidget(info)
-
-        toggles_box = QGroupBox("Zonas activas")
+        toggles_box = QGroupBox("Zonas activas (detección automática en 1080p / 2K / 4K)")
         tlay = QVBoxLayout(toggles_box)
         self._zone_checkboxes: dict[str, QCheckBox] = {}
         for z in self.config.zones:
-            cb = QCheckBox(f"{z.name} ({z.cols}×{z.rows}) — ({z.x}, {z.y}) {z.width}×{z.height}")
+            cb = QCheckBox(f"{z.name} ({z.cols}×{z.rows})")
             cb.setChecked(z.enabled)
             cb.stateChanged.connect(self._on_zone_toggled)
             tlay.addWidget(cb)
             self._zone_checkboxes[z.name] = cb
         lay.addWidget(toggles_box)
 
-        cal_box = QGroupBox("Calibrar arrastrando sobre PoE 2")
+        cal_box = QGroupBox("Calibración manual (solo si hace falta)")
         clay = QVBoxLayout(cal_box)
 
         r1 = QHBoxLayout()
-        b1 = QPushButton("Calibrar Ritual (12×10)")
+        b1 = QPushButton("Ritual")
         b1.clicked.connect(lambda: self._start_calibrate_zone("Ritual Favours", 12, 10, "ritual"))
         r1.addWidget(b1)
-        b_exp = QPushButton("Calibrar Expedición (12×11)")
+        b_exp = QPushButton("Expedición")
         b_exp.clicked.connect(lambda: self._start_calibrate_zone("Expedition", 12, 11, "expedition"))
         r1.addWidget(b_exp)
+        b2 = QPushButton("Inventario")
+        b2.clicked.connect(lambda: self._start_calibrate_zone("Inventory", 12, 5, "inventory"))
+        r1.addWidget(b2)
+        b3 = QPushButton("Stash")
+        b3.clicked.connect(lambda: self._start_calibrate_zone("Stash (12×12)", 12, 12, "stash"))
+        r1.addWidget(b3)
         clay.addLayout(r1)
 
-        r2 = QHBoxLayout()
-        b2 = QPushButton("Calibrar Inventario (12×5)")
-        b2.clicked.connect(lambda: self._start_calibrate_zone("Inventory", 12, 5, "inventory"))
-        r2.addWidget(b2)
-        b3 = QPushButton("Calibrar Stash (12×12)")
-        b3.clicked.connect(lambda: self._start_calibrate_zone("Stash (12×12)", 12, 12, "stash"))
-        r2.addWidget(b3)
-        b4 = QPushButton("Calibrar Stash Quad (24×24)")
-        b4.clicked.connect(lambda: self._start_calibrate_zone("Stash Quad (24×24)", 24, 24, "stash_quad"))
-        r2.addWidget(b4)
-        clay.addLayout(r2)
-
-        b_reset = QPushButton("Restablecer zonas a tu resolución actual (1080p / 2K / 4K)")
+        b_reset = QPushButton("Restablecer zonas a tu resolución actual")
         b_reset.clicked.connect(self._reset_default_zones)
         clay.addWidget(b_reset)
         lay.addWidget(cal_box)
+
+        adv_box = QGroupBox("Opciones avanzadas")
+        adv_form = QFormLayout(adv_box)
+
+        self.source_combo = QComboBox()
+        self.source_combo.addItems(["poe.ninja", "poe2scout"])
+        self.source_combo.setCurrentText(self.config.price_source)
+        self.source_combo.currentTextChanged.connect(self._on_settings_changed)
+        adv_form.addRow("Fuente:", self.source_combo)
+
+        self.unit_combo = QComboBox()
+        self.unit_combo.addItem("Automático (Exalted / Divine)", "auto")
+        self.unit_combo.addItem("Solo Exalted", "exalted")
+        self.unit_combo.addItem("Solo Divine", "divine")
+        idx = self.unit_combo.findData(self.config.display_unit)
+        if idx >= 0:
+            self.unit_combo.setCurrentIndex(idx)
+        self.unit_combo.currentIndexChanged.connect(self._on_settings_changed)
+        adv_form.addRow("Moneda:", self.unit_combo)
+
+        self.hold_checkbox = QCheckBox("Mantener pulsado F7 para ver (ocultar al soltar)")
+        self.hold_checkbox.setChecked(self.config.hold_to_show)
+        self.hold_checkbox.stateChanged.connect(self._on_hotkeys_changed)
+        adv_form.addRow(self.hold_checkbox)
+
+        self.poe_only_checkbox = QCheckBox("Solo activar atajos cuando PoE 2 esté en primer plano")
+        self.poe_only_checkbox.setChecked(self.config.only_when_poe2_focused)
+        self.poe_only_checkbox.stateChanged.connect(self._on_settings_changed)
+        adv_form.addRow(self.poe_only_checkbox)
+
+        lay.addWidget(adv_box)
         lay.addStretch(1)
         return w
 
@@ -756,24 +749,50 @@ class ControlPanelWindow(QMainWindow):
         self.tray = QSystemTrayIcon(_make_tray_icon(), self)
         menu = QMenu()
         act_show = QAction("Mostrar panel", self)
-        act_show.triggered.connect(self.showNormal)
+        act_show.triggered.connect(self._restore_from_tray)
         act_scan = QAction("Escanear pantalla", self)
         act_scan.triggered.connect(self.trigger_grid_scan)
+        self._tray_mute_act = QAction("Silenciar sonido", self)
+        self._tray_mute_act.setCheckable(True)
+        self._tray_mute_act.setChecked(not self.config.divine_alert_sound)
+        self._tray_mute_act.toggled.connect(self._on_tray_mute_toggled)
         act_refresh = QAction("Actualizar precios", self)
         act_refresh.triggered.connect(lambda: self.refresh_prices(force=True))
         act_update = QAction("Buscar actualizaciones de la app", self)
-        act_update.triggered.connect(lambda: (self.showNormal(), self.check_for_updates(manual=True)))
+        act_update.triggered.connect(lambda: (self._restore_from_tray(), self.check_for_updates(manual=True)))
         act_quit = QAction("Salir", self)
         act_quit.triggered.connect(self._quit_app)
         menu.addAction(act_show)
         menu.addAction(act_scan)
+        menu.addAction(self._tray_mute_act)
         menu.addAction(act_refresh)
         menu.addAction(act_update)
         menu.addSeparator()
         menu.addAction(act_quit)
         self.tray.setContextMenu(menu)
-        self.tray.setToolTip("PoE 2 Price Overlay v2")
+        self.tray.setToolTip(f"PoE 2 Price Overlay v{__version__}")
+        self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self._restore_from_tray()
+
+    def _on_tray_mute_toggled(self, muted: bool) -> None:
+        self.divine_alert_cb.blockSignals(True)
+        self.divine_alert_cb.setChecked(not muted)
+        self.divine_alert_cb.blockSignals(False)
+        self.config.divine_alert_sound = not muted
+        self.config.save()
+
+    def _on_volume_changed(self, value: int) -> None:
+        self.config.divine_alert_volume = max(0.04, min(0.45, value / 100.0))
+        self.config.save()
 
     def _setup_timers(self) -> None:
         # Silent background price refresh timer (default every 30 min)
@@ -782,7 +801,7 @@ class ControlPanelWindow(QMainWindow):
         interval_ms = max(10, self.config.auto_refresh_minutes) * 60 * 1000
         self._price_refresh_timer.start(interval_ms)
 
-        # Lightweight Ritual watcher (auto-open, auto-reroll, auto-hide using ~2ms ROI capture)
+        # Lightweight Ritual watcher (auto-open, auto-reroll, auto-hide)
         self._ritual_watcher = QTimer(self)
         self._ritual_watcher.timeout.connect(self._poll_ritual_reroll)
         self._ritual_watcher.start(750)
@@ -827,64 +846,47 @@ class ControlPanelWindow(QMainWindow):
     def _sync_filter_controls(self) -> None:
         val = float(self.config.min_exalted_to_show)
         self.quick_filter_combo.blockSignals(True)
-        matched = -1
+        matched = 0
         for i in range(self.quick_filter_combo.count()):
             data = self.quick_filter_combo.itemData(i)
             if data is not None and abs(float(data) - val) < 0.25:
                 matched = i
                 break
-        if matched >= 0:
-            self.quick_filter_combo.setCurrentIndex(matched)
-        else:
-            # Custom numeric spinbox value
-            self.quick_filter_combo.setCurrentIndex(self.quick_filter_combo.count() - 1)
+        self.quick_filter_combo.setCurrentIndex(matched)
         self.quick_filter_combo.blockSignals(False)
-
-        self.min_ex_spin.blockSignals(True)
-        if val >= 0.0:
-            self.min_ex_spin.setValue(val)
-        self.min_ex_spin.setEnabled(val >= 0.0)
-        self.min_ex_spin.blockSignals(False)
 
     def _on_quick_filter_changed(self) -> None:
         data = self.quick_filter_combo.currentData()
-        if data is None:
-            # Custom mode selected -> enable spinbox
-            self.min_ex_spin.setEnabled(True)
-            self.config.min_exalted_to_show = float(self.min_ex_spin.value())
-        else:
-            val = float(data)
-            self.config.min_exalted_to_show = val
-            self.min_ex_spin.blockSignals(True)
-            if val >= 0.0:
-                self.min_ex_spin.setValue(val)
-            self.min_ex_spin.setEnabled(val >= 0.0)
-            self.min_ex_spin.blockSignals(False)
-        self.config.save()
-        if self.overlay.has_scan_results and self._last_scan_zones:
-            self._apply_scan_display()
+        if data is not None:
+            self.config.min_exalted_to_show = float(data)
+            self.config.save()
+            if self.overlay.has_scan_results and self._last_scan_zones:
+                self._apply_scan_display()
 
     def _on_settings_changed(self) -> None:
         new_league = self.league_combo.currentText()
-        new_source = self.source_combo.currentText()
+        new_source = self.source_combo.currentText() if hasattr(self, "source_combo") else self.config.price_source
         league_or_source_changed = (new_league != self.config.league) or (new_source != self.config.price_source)
 
         self.config.league = new_league
         self.config.price_source = new_source
-        self.config.display_unit = str(self.unit_combo.currentData() or "auto")
-        if self.min_ex_spin.isEnabled():
-            self.config.min_exalted_to_show = float(self.min_ex_spin.value())
-            self._sync_filter_controls()
+        if hasattr(self, "unit_combo"):
+            self.config.display_unit = str(self.unit_combo.currentData() or "auto")
         self.config.badge_scale = float(self.badge_scale_combo.currentData() or 1.22)
-        self.config.auto_detect_open_panels = self.auto_panel_cb.isChecked()
+        self.config.auto_detect_open_panels = True
         self.config.auto_scan_ritual_open = self.ritual_open_cb.isChecked()
-        self.config.auto_scan_ritual_reroll = self.ritual_reroll_cb.isChecked()
+        self.config.auto_scan_ritual_reroll = self.ritual_open_cb.isChecked()
         self.config.reroll_guard_enabled = self.reroll_guard_cb.isChecked()
-        self.config.defer_tracker_enabled = self.defer_tracker_cb.isChecked()
-        self.config.read_stack_sizes = self.stacks_cb.isChecked()
+        self.config.defer_tracker_enabled = self.reroll_guard_cb.isChecked()
+        self.config.read_stack_sizes = True
         self.config.divine_alert_sound = self.divine_alert_cb.isChecked()
+        if hasattr(self, "_tray_mute_act"):
+            self._tray_mute_act.blockSignals(True)
+            self._tray_mute_act.setChecked(not self.config.divine_alert_sound)
+            self._tray_mute_act.blockSignals(False)
         self.config.highlight_best_pick = False
-        self.config.only_when_poe2_focused = self.poe_only_checkbox.isChecked()
+        if hasattr(self, "poe_only_checkbox"):
+            self.config.only_when_poe2_focused = self.poe_only_checkbox.isChecked()
         self.config.save()
 
         self.overlay.update_settings(
@@ -909,13 +911,12 @@ class ControlPanelWindow(QMainWindow):
     def _on_hotkeys_changed(self) -> None:
         self.config.scan_hotkey = self.scan_key_edit.text().strip().lower() or "f7"
         self.config.filter_hotkey = self.filter_key_edit.text().strip().lower()
-        self.config.hover_hotkey = self.hover_key_edit.text().strip().lower()
         self.scan_key_edit.setText(self.config.scan_hotkey)
         self.filter_key_edit.setText(self.config.filter_hotkey)
-        self.hover_key_edit.setText(self.config.hover_hotkey)
-        self.config.hold_to_show = self.hold_checkbox.isChecked()
+        if hasattr(self, "hold_checkbox"):
+            self.config.hold_to_show = self.hold_checkbox.isChecked()
         self.config.save()
-        self.scan_now_btn.setText(f"Escanear Ritual ({self.config.scan_hotkey.upper()})")
+        self.scan_now_btn.setText(f"Escanear ({self.config.scan_hotkey.upper()})")
         self.hotkeys.update_keys(
             scan_key=self.config.scan_hotkey,
             hover_key=self.config.hover_hotkey,
@@ -975,6 +976,32 @@ class ControlPanelWindow(QMainWindow):
         self.refresh_btn.setEnabled(True)
         self.status_label.setText(f"Error cargando precios: {err}")
 
+    def _zones_for_capture(self, ox: int, oy: int, cap_w: int, cap_h: int, zones: list[ScanZone]) -> list[ScanZone]:
+        """Return zones mapped to the captured monitor (handles multi-monitor & mixed resolutions automatically)."""
+        if ox == 0 and oy == 0 and cap_w == self.config.screen_w and cap_h == self.config.screen_h:
+            return zones
+        defaults_by_type = {z.zone_type: z for z in OverlayConfig.default_zones_for_resolution(cap_w, cap_h)}
+        mapped: list[ScanZone] = []
+        for z in zones:
+            dz = defaults_by_type.get(z.zone_type)
+            if dz is not None:
+                mapped.append(
+                    ScanZone(
+                        name=z.name,
+                        x=ox + dz.x,
+                        y=oy + dz.y,
+                        width=dz.width,
+                        height=dz.height,
+                        cols=z.cols,
+                        rows=z.rows,
+                        enabled=z.enabled,
+                        zone_type=z.zone_type,
+                    )
+                )
+            else:
+                mapped.append(z)
+        return mapped
+
     def _poll_ritual_reroll(self) -> None:
         """Watch Ritual Favours & Expedition: auto-scan on open, auto-rescan on Reroll, auto-hide on close."""
         if self.scanner is None or self._scan_in_progress:
@@ -1005,8 +1032,10 @@ class ControlPanelWindow(QMainWindow):
         except Exception:
             return
 
+        cap_h, cap_w = screen_bgr.shape[:2]
+        mapped_watched = self._zones_for_capture(ox, oy, cap_w, cap_h, watched_zones)
         open_refined: Optional[ScanZone] = None
-        for wz in watched_zones:
+        for wz in mapped_watched:
             local = ScanZone(
                 name=wz.name,
                 x=wz.x - ox,
@@ -1096,13 +1125,18 @@ class ControlPanelWindow(QMainWindow):
             self.status_label.setText(f"Error capturando pantalla: {exc}")
             return
 
+        cap_h, cap_w = screen_bgr.shape[:2]
+        self.overlay.sync_to_screen_rect(ox, oy, cap_w, cap_h)
+
         self._scan_req_id += 1
         req_id = self._scan_req_id
         self._scan_in_progress = True
         if not silent_empty:
             self.overlay.show_toast("Escaneando...", duration_ms=4000)
 
-        enabled_zones = [z for z in self.config.zones if z.enabled]
+        enabled_zones = self._zones_for_capture(
+            ox, oy, cap_w, cap_h, [z for z in self.config.zones if z.enabled]
+        )
         self._scan_threads = [t for t in self._scan_threads if t.isRunning()]
         worker = _GridScanThread(
             req_id=req_id,
@@ -1239,11 +1273,15 @@ class ControlPanelWindow(QMainWindow):
             )
             jackpots = find_divine_jackpots(all_detections, self.config.divine_alert_threshold)
             if jackpots and self.config.divine_alert_sound:
-                top = jackpots[0]
-                key = f"{top.zone_name}:{top.entry.name}:{top.col},{top.row}"
-                if key != self._last_alerted_jackpot:
-                    self._last_alerted_jackpot = key
-                    play_divine_chime()
+                jp_set = frozenset(f"{d.zone_name}:{d.entry.name}" for d in jackpots)
+                now = time.monotonic()
+                is_same_recent = (jp_set == self._last_alerted_jackpot_set) and (
+                    (now - self._last_alerted_jackpot_at) < 45.0
+                )
+                if not is_same_recent:
+                    self._last_alerted_jackpot_set = jp_set
+                    self._last_alerted_jackpot_at = now
+                    play_divine_chime(volume=self.config.divine_alert_volume)
         else:
             self._last_scan_zones = []
             self._last_scan_raw_detections = []
@@ -1639,6 +1677,7 @@ class ControlPanelWindow(QMainWindow):
                 webbrowser.open(self._pending_update.release_url)
 
     def _quit_app(self) -> None:
+        self._force_quit = True
         self._ritual_watcher.stop()
         self._price_refresh_timer.stop()
         self.hotkeys.stop()
@@ -1646,8 +1685,21 @@ class ControlPanelWindow(QMainWindow):
         self.overlay.close()
         self.tray.hide()
         self.close()
+        QApplication.quit()
 
     def closeEvent(self, event) -> None:
+        if not self._force_quit and self.tray.isVisible():
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self.tray.showMessage(
+                    "PoE 2 Price Overlay",
+                    "Sigue activo en la bandeja del sistema (clic derecho → Salir).",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    2800,
+                )
+            return
         self._ritual_watcher.stop()
         self._price_refresh_timer.stop()
         self.hotkeys.stop()

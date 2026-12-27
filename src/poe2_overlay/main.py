@@ -98,7 +98,7 @@ def _run_gui() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("PoE2 Price Overlay")
-    app.setQuitOnLastWindowClosed(True)
+    app.setQuitOnLastWindowClosed(False)
 
     sw, sh = get_primary_screen_size()
     config = OverlayConfig.load(screen_w=sw, screen_h=sh)

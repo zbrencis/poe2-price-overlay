@@ -50,6 +50,7 @@ class OverlayConfig:
     interactive_price_check: bool = False
     auto_price_on_ctrl_c: bool = False
     divine_alert_sound: bool = True
+    divine_alert_volume: float = 0.16
     divine_alert_threshold: float = 1.0
     highlight_best_pick: bool = False
     screen_w: int = 0
@@ -156,6 +157,7 @@ class OverlayConfig:
             "interactive_price_check": self.interactive_price_check,
             "auto_price_on_ctrl_c": self.auto_price_on_ctrl_c,
             "divine_alert_sound": self.divine_alert_sound,
+            "divine_alert_volume": self.divine_alert_volume,
             "divine_alert_threshold": self.divine_alert_threshold,
             "highlight_best_pick": self.highlight_best_pick,
             "screen_w": self.screen_w,
@@ -219,6 +221,7 @@ class OverlayConfig:
             interactive_price_check=bool(data.get("interactive_price_check", cls.interactive_price_check)),
             auto_price_on_ctrl_c=auto_ctrl_c,
             divine_alert_sound=bool(data.get("divine_alert_sound", cls.divine_alert_sound)),
+            divine_alert_volume=max(0.04, min(0.45, float(data.get("divine_alert_volume", cls.divine_alert_volume)))),
             divine_alert_threshold=float(data.get("divine_alert_threshold", cls.divine_alert_threshold)),
             highlight_best_pick=highlight_top,
             screen_w=int(data.get("screen_w", 0) or 0),
