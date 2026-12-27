@@ -52,31 +52,50 @@ class OverlayConfig:
     divine_alert_sound: bool = True
     divine_alert_threshold: float = 1.0
     highlight_best_pick: bool = False
+    screen_w: int = 0
+    screen_h: int = 0
     zones: list[ScanZone] = field(default_factory=list)
 
     @classmethod
     def default_zones_for_resolution(cls, width: int = 1920, height: int = 1080) -> list[ScanZone]:
-        """Compute proportional default zones for PoE 2 16:9 UI layouts.
+        """Compute height-scaled default zones for any resolution (1080p, 2K, 4K, 21:9, 16:10).
 
-        Ritual Favours (12x10) is enabled by default; Inventory and Stash zones remain optional.
+        PoE 2 scales UI panels proportionally to the 16:9 safe height rather than raw monitor width.
+        Ritual Favours (12x10) and Expedition (12x11) are enabled by default; Inventory and Stash remain optional.
         """
+        ui_h = min(float(height), float(width) * (9.0 / 16.0))
+        ui_w = ui_h * (16.0 / 9.0)
+        x_off = (float(width) - ui_w) * 0.5
+        y_off = (float(height) - ui_h) * 0.5
+
         ritual = ScanZone(
             name="Ritual Favours",
-            x=int(round(width * 0.1590)),
-            y=int(round(height * 0.2456)),
-            width=int(round(width * 0.3290)),
-            height=int(round(height * 0.4893)),
+            x=int(round(x_off + ui_w * 0.1590)),
+            y=int(round(y_off + ui_h * 0.2456)),
+            width=int(round(ui_w * 0.3290)),
+            height=int(round(ui_h * 0.4893)),
             cols=12,
             rows=10,
             enabled=True,
             zone_type="ritual",
         )
+        expedition = ScanZone(
+            name="Expedition",
+            x=int(round(x_off + ui_w * 0.1590)),
+            y=int(round(y_off + ui_h * 0.2150)),
+            width=int(round(ui_w * 0.3290)),
+            height=int(round(ui_h * 0.5382)),
+            cols=12,
+            rows=11,
+            enabled=True,
+            zone_type="expedition",
+        )
         inventory = ScanZone(
             name="Inventory",
-            x=int(round(width * 0.6620)),
-            y=int(round(height * 0.5463)),
-            width=int(round(width * 0.3290)),
-            height=int(round(height * 0.2438)),
+            x=int(round(x_off + ui_w * 0.6620)),
+            y=int(round(y_off + ui_h * 0.5463)),
+            width=int(round(ui_w * 0.3290)),
+            height=int(round(ui_h * 0.2438)),
             cols=12,
             rows=5,
             enabled=False,
@@ -84,10 +103,10 @@ class OverlayConfig:
         )
         stash = ScanZone(
             name="Stash (12×12)",
-            x=int(round(width * 0.0095)),
-            y=int(round(height * 0.1450)),
-            width=int(round(width * 0.3290)),
-            height=int(round(height * 0.5850)),
+            x=int(round(x_off + ui_w * 0.0095)),
+            y=int(round(y_off + ui_h * 0.1450)),
+            width=int(round(ui_w * 0.3290)),
+            height=int(round(ui_h * 0.5850)),
             cols=12,
             rows=12,
             enabled=False,
@@ -95,16 +114,16 @@ class OverlayConfig:
         )
         stash_quad = ScanZone(
             name="Stash Quad (24×24)",
-            x=int(round(width * 0.0095)),
-            y=int(round(height * 0.1450)),
-            width=int(round(width * 0.3290)),
-            height=int(round(height * 0.5850)),
+            x=int(round(x_off + ui_w * 0.0095)),
+            y=int(round(y_off + ui_h * 0.1450)),
+            width=int(round(ui_w * 0.3290)),
+            height=int(round(ui_h * 0.5850)),
             cols=24,
             rows=24,
             enabled=False,
             zone_type="stash_quad",
         )
-        return [ritual, inventory, stash, stash_quad]
+        return [ritual, expedition, inventory, stash, stash_quad]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -139,6 +158,8 @@ class OverlayConfig:
             "divine_alert_sound": self.divine_alert_sound,
             "divine_alert_threshold": self.divine_alert_threshold,
             "highlight_best_pick": self.highlight_best_pick,
+            "screen_w": self.screen_w,
+            "screen_h": self.screen_h,
             "zones": [z.to_dict() for z in self.zones],
         }
 
@@ -159,9 +180,9 @@ class OverlayConfig:
             if abs(opacity - 0.92) < 1e-6:
                 opacity = 0.96
         if cfg_ver < 4:
-            # v2.6.0 Ritual-only focus: disable Inventory & clipboard/unit-item hooks to avoid conflicts with other overlays
+            # v2.6.0 Ritual/Expedition focus: disable Inventory & clipboard/unit-item hooks to avoid conflicts
             for z in zones:
-                if z.zone_type != "ritual":
+                if z.zone_type not in ("ritual", "expedition"):
                     z.enabled = False
             if hover_hk.strip().lower() in ("f8", "ctrl+c"):
                 hover_hk = ""
@@ -200,6 +221,8 @@ class OverlayConfig:
             divine_alert_sound=bool(data.get("divine_alert_sound", cls.divine_alert_sound)),
             divine_alert_threshold=float(data.get("divine_alert_threshold", cls.divine_alert_threshold)),
             highlight_best_pick=highlight_top,
+            screen_w=int(data.get("screen_w", 0) or 0),
+            screen_h=int(data.get("screen_h", 0) or 0),
             zones=zones,
         )
 
@@ -210,12 +233,32 @@ class OverlayConfig:
             try:
                 data = json.loads(cfg_path.read_text(encoding="utf-8"))
                 cfg = cls.from_dict(data)
+                defaults = cls.default_zones_for_resolution(screen_w, screen_h)
                 if not cfg.zones:
-                    cfg.zones = cls.default_zones_for_resolution(screen_w, screen_h)
+                    cfg.zones = defaults
+                elif cfg.screen_w != screen_w or cfg.screen_h != screen_h:
+                    # Screen resolution or DPI changed (e.g. 1080p -> 2K/4K): auto-rescale default zones
+                    enabled_by_type = {z.zone_type: z.enabled for z in cfg.zones}
+                    for dz in defaults:
+                        if dz.zone_type in enabled_by_type:
+                            dz.enabled = enabled_by_type[dz.zone_type]
+                    cfg.zones = defaults
+                else:
+                    # Ensure Expedition zone exists for users upgrading from earlier versions
+                    existing_types = {z.zone_type for z in cfg.zones}
+                    for dz in defaults:
+                        if dz.zone_type == "expedition" and "expedition" not in existing_types:
+                            cfg.zones.insert(1, dz)
+                cfg.screen_w = screen_w
+                cfg.screen_h = screen_h
                 return cfg
             except Exception:
                 pass
-        return cls(zones=cls.default_zones_for_resolution(screen_w, screen_h))
+        return cls(
+            screen_w=screen_w,
+            screen_h=screen_h,
+            zones=cls.default_zones_for_resolution(screen_w, screen_h),
+        )
 
     def save(self, path: Path | None = None) -> Path:
         cfg_path = path or (default_data_dir() / "config.json")

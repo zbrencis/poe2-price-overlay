@@ -680,7 +680,7 @@ def test_stack_reader_synthetic_badge() -> None:
 
 def test_config_roundtrip(tmp_path: Path) -> None:
     cfg = OverlayConfig.load(path=tmp_path / "missing.json", screen_w=2560, screen_h=1440)
-    assert len(cfg.zones) == 4  # Ritual, Inventory, Stash 12x12, Stash Quad 24x24
+    assert len(cfg.zones) == 5  # Ritual, Expedition, Inventory, Stash 12x12, Stash Quad 24x24
     assert any(z.cols == 24 and z.rows == 24 for z in cfg.zones)
     assert cfg.highlight_best_pick is False
     assert cfg.filter_hotkey == "f6"
@@ -850,4 +850,102 @@ def test_updater_semver_and_release_parsing(monkeypatch: pytest.MonkeyPatch) -> 
     assert info.is_update_available is True
     assert info.latest_version == "2.2.0"
     assert info.installer_url == "https://example.com/Setup.exe"
+
+
+def _draw_synthetic_poe2_grid(
+    W: int,
+    H: int,
+    gx: int,
+    gy: int,
+    cols: int,
+    rows: int,
+    cell: float,
+) -> np.ndarray:
+    """Render a realistic dark obsidian PoE 2 grid over a noisy gameplay background."""
+    rng = np.random.default_rng(42)
+    img = rng.integers(55, 130, size=(H, W, 3), dtype=np.uint8)
+    gw = int(round(cols * cell))
+    gh = int(round(rows * cell))
+    # Dark obsidian slot interior
+    img[gy : gy + gh, gx : gx + gw] = (18, 16, 15)
+    # Crisp PoE 2 bronze/grey cell borders (thickness scales with resolution)
+    thick = max(1, int(round(H / 1080.0)))
+    border_col = (72, 76, 84)
+    for c in range(cols + 1):
+        x = min(W - 1, gx + int(round(c * cell)))
+        img[gy : gy + gh, max(0, x - thick // 2) : min(W, x + (thick + 1) // 2)] = border_col
+    for r in range(rows + 1):
+        y = min(H - 1, gy + int(round(r * cell)))
+        img[max(0, y - thick // 2) : min(H, y + (thick + 1) // 2), gx : gx + gw] = border_col
+    # Add some bright item silhouettes inside a few cells
+    for r, c in [(1, 2), (2, 5), (4, 8), (6, 3)]:
+        if r < rows and c < cols:
+            cx0 = gx + int(round((c + 0.22) * cell))
+            cy0 = gy + int(round((r + 0.22) * cell))
+            cx1 = gx + int(round((c + 0.78) * cell))
+            cy1 = gy + int(round((r + 0.78) * cell))
+            img[cy0:cy1, cx0:cx1] = (170, 195, 220)
+    return img
+
+
+@pytest.mark.parametrize(
+    "W,H,shift_x,shift_y,zone_type",
+    [
+        (1920, 1080, 0, 0, "ritual"),
+        (2560, 1440, 95, -45, "ritual"),
+        (3840, 2160, -140, 80, "ritual"),
+        (3440, 1440, -180, 30, "ritual"),
+        (2560, 1440, 80, 40, "expedition"),
+    ],
+)
+def test_locate_grid_zone_multi_resolution_and_expedition(
+    W: int, H: int, shift_x: int, shift_y: int, zone_type: str
+) -> None:
+    from poe2_overlay.grid_detector import is_panel_open, locate_grid_zone
+
+    zones = OverlayConfig.default_zones_for_resolution(W, H)
+    zone = next(z for z in zones if z.zone_type == zone_type)
+
+    true_x = max(40, zone.x + shift_x)
+    true_y = max(40, zone.y + shift_y)
+    cell = zone.height / float(zone.rows)
+    screen = _draw_synthetic_poe2_grid(W, H, true_x, true_y, zone.cols, zone.rows, cell)
+
+    found, is_open = locate_grid_zone(screen, zone)
+    assert is_open is True
+    assert abs(found.x - true_x) <= max(6, int(cell * 0.12))
+    assert abs(found.y - true_y) <= max(6, int(cell * 0.12))
+    assert abs(found.width - zone.width) <= max(10, int(zone.width * 0.04))
+    assert abs(found.height - zone.height) <= max(10, int(zone.height * 0.04))
+
+    # Plain gameplay noise with no open panel must be rejected
+    rng = np.random.default_rng(7)
+    noise = rng.integers(60, 150, size=(H, W, 3), dtype=np.uint8)
+    _, open_noise = locate_grid_zone(noise, zone)
+    assert open_noise is False
+    assert is_panel_open(noise, zone) is False
+
+
+def test_config_auto_rescales_when_resolution_changes(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    # Simulate an old 1080p config saved before screen_w/screen_h existed
+    old_cfg = OverlayConfig(zones=OverlayConfig.default_zones_for_resolution(1920, 1080))
+    old_cfg.save(cfg_path)
+
+    # Loading on a 2K (2560x1440) monitor must auto-rescale zones & include Expedition
+    loaded_2k = OverlayConfig.load(cfg_path, screen_w=2560, screen_h=1440)
+    assert loaded_2k.screen_w == 2560
+    assert loaded_2k.screen_h == 1440
+    ritual_2k = next(z for z in loaded_2k.zones if z.zone_type == "ritual")
+    exp_2k = next(z for z in loaded_2k.zones if z.zone_type == "expedition")
+    assert ritual_2k.enabled is True
+    assert exp_2k.enabled is True
+    assert ritual_2k.width == int(round(2560 * 0.3290))
+    assert ritual_2k.height == int(round(1440 * 0.4893))
+
+    # Ultrawide 3440x1440 must keep square cells (scaled by height, not stretched by width)
+    uw_zones = OverlayConfig.default_zones_for_resolution(3440, 1440)
+    ritual_uw = next(z for z in uw_zones if z.zone_type == "ritual")
+    assert abs(ritual_uw.cell_width - ritual_uw.cell_height) <= 1.5
+
 

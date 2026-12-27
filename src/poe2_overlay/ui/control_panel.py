@@ -40,7 +40,7 @@ from ..alerts import find_divine_jackpots, play_divine_chime
 from ..clipboard_parser import parse_poe2_clipboard, price_clipboard_item
 from ..config import OverlayConfig
 from ..defer_tracker import DeferredItem, DeferTracker
-from ..grid_detector import compute_zone_signature, is_panel_open, refine_zone_grid
+from ..grid_detector import compute_zone_signature, is_panel_open, locate_grid_zone, refine_zone_grid
 from ..hotkeys import GlobalHotkeyManager, SENTINEL_TEXT, is_native_ctrl_c, trigger_copy_and_read_clipboard
 from ..models import ClipboardPriceResult, DetectedItem, ScanZone, format_price, format_price_parts
 from ..pricing import PriceCatalog, PricingClient
@@ -278,7 +278,13 @@ class _GridScanThread(QThread):
         active_types: set[str] = set()
         ritual_sig = None
 
-        try:
+        def _scan_pass(check_open_flag: bool) -> tuple[list[ScanZone], list[DetectedItem], set[str], object]:
+            pass_zones: list[ScanZone] = []
+            pass_dets: list[DetectedItem] = []
+            pass_types: set[str] = set()
+            pass_sig = None
+            vendor_candidates: list[tuple[ScanZone, list[DetectedItem], object]] = []
+
             for zone in self.zones:
                 local_zone = ScanZone(
                     name=zone.name,
@@ -296,22 +302,47 @@ class _GridScanThread(QThread):
                     local_zone,
                     match_threshold=self.match_threshold,
                     min_exalted=self.min_exalted,
-                    check_open=self.check_open,
+                    check_open=check_open_flag,
                     read_stacks=self.read_stacks,
                     mark_best_pick=False,
+                    auto_locate=True,
                 )
-                if zone.zone_type == "ritual" and dets:
-                    ritual_sig = compute_zone_signature(self.screen_bgr, rz)
+                sig = compute_zone_signature(self.screen_bgr, rz) if (zone.zone_type in ("ritual", "expedition") and dets) else None
 
                 rz.x += self.ox
                 rz.y += self.oy
                 for d in dets:
                     d.screen_x += self.ox
                     d.screen_y += self.oy
-                if dets:
-                    refined_zones.append(rz)
-                    all_detections.extend(dets)
-                    active_types.add(zone.zone_type)
+
+                if not dets:
+                    continue
+
+                if zone.zone_type in ("ritual", "expedition"):
+                    vendor_candidates.append((rz, dets, sig))
+                else:
+                    pass_zones.append(rz)
+                    pass_dets.extend(dets)
+                    pass_types.add(zone.zone_type)
+
+            # Ritual and Expedition share the left-side vendor slot; keep the stronger match if both fire
+            if vendor_candidates:
+                best_rz, best_dets, best_sig = max(
+                    vendor_candidates,
+                    key=lambda item: (len(item[1]), sum(d.confidence for d in item[1])),
+                )
+                pass_zones.insert(0, best_rz)
+                pass_dets = list(best_dets) + pass_dets
+                pass_types.add(best_rz.zone_type)
+                pass_sig = best_sig
+
+            return pass_zones, pass_dets, pass_types, pass_sig
+
+        try:
+            refined_zones, all_detections, active_types, ritual_sig = _scan_pass(self.check_open)
+            # On manual F7 press, if strict panel-open detection missed, try once more without the gate
+            if not all_detections and not self.silent_empty and self.check_open:
+                refined_zones, all_detections, active_types, ritual_sig = _scan_pass(False)
         except Exception:
             logger.exception("Grid scan worker failed")
 
@@ -580,12 +611,12 @@ class ControlPanelWindow(QMainWindow):
         self.hover_key_edit.editingFinished.connect(self._on_hotkeys_changed)
         hk_form.addRow("Ítem individual (opcional):", self.hover_key_edit)
 
-        self.ritual_open_cb = QCheckBox("Auto-escanear automáticamente al abrir Ritual Favours (sin pulsar F7)")
+        self.ritual_open_cb = QCheckBox("Auto-escanear automáticamente al abrir Ritual / Expedición (sin pulsar F7)")
         self.ritual_open_cb.setChecked(self.config.auto_scan_ritual_open)
         self.ritual_open_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.ritual_open_cb)
 
-        self.ritual_reroll_cb = QCheckBox("Auto-reescanear al dar Reroll en Ritual Favours")
+        self.ritual_reroll_cb = QCheckBox("Auto-reescanear al dar Reroll en Ritual / Expedición")
         self.ritual_reroll_cb.setChecked(self.config.auto_scan_ritual_reroll)
         self.ritual_reroll_cb.stateChanged.connect(self._on_settings_changed)
         hk_form.addRow(self.ritual_reroll_cb)
@@ -658,12 +689,15 @@ class ControlPanelWindow(QMainWindow):
         b1 = QPushButton("Calibrar Ritual (12×10)")
         b1.clicked.connect(lambda: self._start_calibrate_zone("Ritual Favours", 12, 10, "ritual"))
         r1.addWidget(b1)
-        b2 = QPushButton("Calibrar Inventario (12×5)")
-        b2.clicked.connect(lambda: self._start_calibrate_zone("Inventory", 12, 5, "inventory"))
-        r1.addWidget(b2)
+        b_exp = QPushButton("Calibrar Expedición (12×11)")
+        b_exp.clicked.connect(lambda: self._start_calibrate_zone("Expedition", 12, 11, "expedition"))
+        r1.addWidget(b_exp)
         clay.addLayout(r1)
 
         r2 = QHBoxLayout()
+        b2 = QPushButton("Calibrar Inventario (12×5)")
+        b2.clicked.connect(lambda: self._start_calibrate_zone("Inventory", 12, 5, "inventory"))
+        r2.addWidget(b2)
         b3 = QPushButton("Calibrar Stash (12×12)")
         b3.clicked.connect(lambda: self._start_calibrate_zone("Stash (12×12)", 12, 12, "stash"))
         r2.addWidget(b3)
@@ -672,7 +706,7 @@ class ControlPanelWindow(QMainWindow):
         r2.addWidget(b4)
         clay.addLayout(r2)
 
-        b_reset = QPushButton("Restablecer zonas 16:9 a tu resolución actual")
+        b_reset = QPushButton("Restablecer zonas a tu resolución actual (1080p / 2K / 4K)")
         b_reset.clicked.connect(self._reset_default_zones)
         clay.addWidget(b_reset)
         lay.addWidget(cal_box)
@@ -942,11 +976,13 @@ class ControlPanelWindow(QMainWindow):
         self.status_label.setText(f"Error cargando precios: {err}")
 
     def _poll_ritual_reroll(self) -> None:
-        """Watch Ritual Favours with a ~2ms ROI grab: auto-scan on open, auto-rescan on Reroll, auto-hide on close."""
+        """Watch Ritual Favours & Expedition: auto-scan on open, auto-rescan on Reroll, auto-hide on close."""
         if self.scanner is None or self._scan_in_progress:
             return
+        auto_types = {"ritual", "expedition"}
+        has_auto_active = bool(self._active_zone_types & auto_types)
         if not self.config.auto_scan_ritual_open and not (
-            self.config.auto_scan_ritual_reroll and self.overlay.has_scan_results and "ritual" in self._active_zone_types
+            self.config.auto_scan_ritual_reroll and self.overlay.has_scan_results and has_auto_active
         ):
             return
         # Never waste CPU polling when PoE 2 isn't the active window (unless overlay is still displaying stale badges)
@@ -956,56 +992,54 @@ class ControlPanelWindow(QMainWindow):
         if self.config.only_when_poe2_focused and not poe_active:
             return
 
-        ritual_zones = [z for z in self.config.zones if z.enabled and z.zone_type == "ritual"]
-        if not ritual_zones:
+        watched_zones = [z for z in self.config.zones if z.enabled and z.zone_type in auto_types]
+        if not watched_zones:
             return
-        rz = ritual_zones[0]
-        pad = 24
-        cap_x = max(0, rz.x - pad)
-        cap_y = max(0, rz.y - pad)
-        cap_w = rz.width + (rz.x - cap_x) + pad
-        cap_h = rz.height + (rz.y - cap_y) + pad
 
         try:
             if self.overlay.has_scan_results:
                 with self.overlay.excluded_from_capture():
-                    roi_bgr = capture_region_bgr(cap_x, cap_y, cap_w, cap_h)
+                    screen_bgr, ox, oy = capture_screen_bgr()
             else:
-                roi_bgr = capture_region_bgr(cap_x, cap_y, cap_w, cap_h)
+                screen_bgr, ox, oy = capture_screen_bgr()
         except Exception:
             return
 
-        local = ScanZone(
-            name=rz.name,
-            x=rz.x - cap_x,
-            y=rz.y - cap_y,
-            width=rz.width,
-            height=rz.height,
-            cols=rz.cols,
-            rows=rz.rows,
-            enabled=True,
-            zone_type=rz.zone_type,
-        )
-        refined = refine_zone_grid(roi_bgr, local)
-        panel_open = is_panel_open(roi_bgr, refined)
+        open_refined: Optional[ScanZone] = None
+        for wz in watched_zones:
+            local = ScanZone(
+                name=wz.name,
+                x=wz.x - ox,
+                y=wz.y - oy,
+                width=wz.width,
+                height=wz.height,
+                cols=wz.cols,
+                rows=wz.rows,
+                enabled=True,
+                zone_type=wz.zone_type,
+            )
+            refined, is_open = locate_grid_zone(screen_bgr, local)
+            if is_open:
+                open_refined = refined
+                break
 
-        if not panel_open:
+        if open_refined is None:
             self._ritual_was_open = False
             self._ritual_manually_hidden = False
-            if self.overlay.has_scan_results and "ritual" in self._active_zone_types:
+            if self.overlay.has_scan_results and has_auto_active:
                 self._ritual_closed_streak += 1
                 if self._ritual_closed_streak >= 2:
                     self._last_ritual_sig = None
                     self._ritual_closed_streak = 0
-                    if self._active_zone_types == {"ritual"}:
+                    if self._active_zone_types.issubset(auto_types):
                         self.overlay.clear_scan_results()
                         self._active_zone_types.clear()
             return
 
         self._ritual_closed_streak = 0
-        sig = compute_zone_signature(roi_bgr, refined)
+        sig = compute_zone_signature(screen_bgr, open_refined)
 
-        # Case 1: Ritual Favours just opened -> auto-scan without pressing F7!
+        # Case 1: Ritual or Expedition just opened -> auto-scan without pressing F7!
         if not self._ritual_was_open:
             self._ritual_was_open = True
             if self.config.auto_scan_ritual_open and not self._ritual_manually_hidden and not self.overlay.has_scan_results:
@@ -1013,11 +1047,11 @@ class ControlPanelWindow(QMainWindow):
                 self.trigger_grid_scan(silent_empty=True)
                 return
 
-        # Case 2: Ritual Favours already showing -> auto-rescan on Reroll
+        # Case 2: Panel already showing -> auto-rescan on Reroll
         if (
             self.config.auto_scan_ritual_reroll
             and self.overlay.has_scan_results
-            and "ritual" in self._active_zone_types
+            and has_auto_active
             and sig is not None
         ):
             if self._last_ritual_sig is not None:
@@ -1216,7 +1250,13 @@ class ControlPanelWindow(QMainWindow):
             self.overlay.clear_scan_results()
             self._active_zone_types.clear()
             if not silent_empty:
-                self.overlay.show_toast("No se detectó Ritual Favours abierto")
+                tpl_cnt = self.scanner.template_count if self.scanner is not None else 0
+                if tpl_cnt == 0:
+                    msg = "Sin íconos cargados — pulsa 'Actualizar precios ahora'"
+                else:
+                    msg = f"No se detectaron ítems en Ritual / Expedición ({elapsed_ms:.0f} ms)"
+                self.status_label.setText(msg)
+                self.overlay.show_toast(msg)
 
     def _on_clipboard_changed(self) -> None:
         """Instantly price any PoE 2 item copied directly with Ctrl+C in-game (works even if PoE 2 runs as Admin)."""
@@ -1398,6 +1438,8 @@ class ControlPanelWindow(QMainWindow):
 
     def _reset_default_zones(self) -> None:
         w, h = get_primary_screen_size()
+        self.config.screen_w = w
+        self.config.screen_h = h
         self.config.zones = OverlayConfig.default_zones_for_resolution(w, h)
         self.config.save()
         for z in self.config.zones:
@@ -1407,7 +1449,7 @@ class ControlPanelWindow(QMainWindow):
                 cb.setChecked(z.enabled)
                 cb.setText(f"{z.name} ({z.cols}×{z.rows}) — ({z.x}, {z.y}) {z.width}×{z.height}")
                 cb.blockSignals(False)
-        self.overlay.show_toast(f"Zonas 16:9 restablecidas para {w}×{h}")
+        self.overlay.show_toast(f"Zonas restablecidas para {w}×{h}")
 
     def _refresh_session_ui(self) -> None:
         s = self.tracker.summary()

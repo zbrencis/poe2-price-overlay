@@ -8,10 +8,13 @@ import numpy as np
 from .models import ScanZone
 
 
-def refine_zone_grid(screen_bgr: np.ndarray, zone: ScanZone, search_pad: int = 24) -> ScanZone:
-    """Snap a loosely calibrated ScanZone onto exact PoE 2 grid cell borders."""
+def refine_zone_grid(screen_bgr: np.ndarray, zone: ScanZone, search_pad: int | None = None) -> ScanZone:
+    """Snap a loosely calibrated ScanZone onto exact PoE 2 grid cell borders (resolution-independent)."""
     H, W = screen_bgr.shape[:2]
-    pad = min(search_pad, max(8, int(zone.cell_width * 0.45)))
+    est_cw = zone.width / max(1, zone.cols)
+    est_ch = zone.height / max(1, zone.rows)
+    auto_pad = max(20, int(round(max(est_cw, est_ch) * 0.65)))
+    pad = auto_pad if search_pad is None else max(8, int(search_pad))
     x0 = max(0, zone.x - pad)
     y0 = max(0, zone.y - pad)
     x1 = min(W, zone.x + zone.width + pad)
@@ -23,11 +26,8 @@ def refine_zone_grid(screen_bgr: np.ndarray, zone: ScanZone, search_pad: int = 2
     gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)).mean(axis=0)
     gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)).mean(axis=1)
 
-    est_cw = zone.width / max(1, zone.cols)
-    est_ch = zone.height / max(1, zone.rows)
-
-    best_x = _find_best_grid_axis(gx, zone.cols, est_cw, zone.x - x0)
-    best_y = _find_best_grid_axis(gy, zone.rows, est_ch, zone.y - y0)
+    best_x = _find_best_grid_axis(gx, zone.cols, est_cw, zone.x - x0, max_shift=pad)
+    best_y = _find_best_grid_axis(gy, zone.rows, est_ch, zone.y - y0, max_shift=pad)
 
     if best_x is None or best_y is None:
         return zone
@@ -39,7 +39,7 @@ def refine_zone_grid(screen_bgr: np.ndarray, zone: ScanZone, search_pad: int = 2
 
     if abs(rx - zone.x) > pad or abs(ry - zone.y) > pad:
         return zone
-    if abs(rw - zone.width) > zone.width * 0.08 or abs(rh - zone.height) > zone.height * 0.08:
+    if abs(rw - zone.width) > zone.width * 0.12 or abs(rh - zone.height) > zone.height * 0.12:
         return zone
 
     return ScanZone(
@@ -55,42 +55,50 @@ def refine_zone_grid(screen_bgr: np.ndarray, zone: ScanZone, search_pad: int = 2
     )
 
 
-def is_panel_open(screen_bgr: np.ndarray, zone: ScanZone) -> bool:
-    """Heuristically verify that a PoE 2 grid UI panel is actually open inside `zone`.
-
-    Prevents wasting time or producing false positives when Ritual Favours,
-    Inventory, or Stash is closed and gameplay/fire/terrain is visible behind it.
-    Checks two strong PoE 2 UI invariants:
-      1. Periodic Sobel edge peaks aligned to the grid's (cols, rows) cell borders.
-      2. Predominantly dark UI tile background (PoE 2 grids are near-black obsidian).
-    """
+def _panel_open_metrics(screen_bgr: np.ndarray, zone: ScanZone) -> tuple[bool, float, float, float, float]:
+    """Compute resolution-normalized grid-openness metrics: (is_open, rx, ry, p30, p60)."""
     H, W = screen_bgr.shape[:2]
     x0 = max(0, zone.x)
     y0 = max(0, zone.y)
     x1 = min(W, zone.x + zone.width)
     y1 = min(H, zone.y + zone.height)
     if (x1 - x0) < zone.cols * 10 or (y1 - y0) < zone.rows * 10:
-        return False
+        return (False, 0.0, 0.0, 255.0, 255.0)
 
-    roi = screen_bgr[y0:y1, x0:x1]
+    # Normalize ROI to canonical cell size so Sobel border ratios are identical on 1080p, 2K, and 4K
+    cell_norm = 20 if max(zone.cols, zone.rows) >= 20 else 32
+    norm_w = zone.cols * cell_norm
+    norm_h = zone.rows * cell_norm
+    roi = cv2.resize(screen_bgr[y0:y1, x0:x1], (norm_w, norm_h), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
-    # Check 1: Dark UI interior (even a mostly-full inventory has dark cell borders/gaps)
+    # Check 1: Dark UI interior (even a full Ritual/Expedition grid has dark cell borders/gaps)
     p30 = float(np.percentile(gray, 30))
     p60 = float(np.percentile(gray, 60))
-    if p30 > 46.0 or p60 > 85.0:
-        return False
+    if p30 > 54.0 or p60 > 102.0:
+        return (False, 0.0, 0.0, p30, p60)
+
+    # Check 1b: All 4 outer strips (col 0, last col, row 0, last row) must also be inside the dark panel
+    # Prevents accepting a box shifted by 1-2 cells off the real grid onto bright gameplay/frames
+    cn = cell_norm
+    edge_strips = (
+        gray[:, :cn],
+        gray[:, -cn:],
+        gray[:cn, :],
+        gray[-cn:, :],
+    )
+    if any(float(np.percentile(strip, 35)) > 62.0 for strip in edge_strips):
+        return (False, 0.0, 0.0, p30, p60)
 
     # Check 2: Grid periodicity along X and Y (Sobel peak at grid lines vs interior median)
     gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)).mean(axis=0)
     gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)).mean(axis=1)
 
-    cw = (x1 - x0) / max(1, zone.cols)
-    ch = (y1 - y0) / max(1, zone.rows)
+    step = float(cell_norm)
 
-    def _axis_ratio(prof: np.ndarray, count: int, step: float) -> float:
+    def _axis_ratio(prof: np.ndarray, count: int) -> float:
         n = len(prof)
-        win = 1 if step < 36.0 else 2
+        win = 2
         line_vals = []
         for k in range(1, count):
             idx = int(round(k * step))
@@ -103,11 +111,160 @@ def is_panel_open(screen_bgr: np.ndarray, zone: ScanZone) -> bool:
         med_bg = max(1.0, float(np.median(prof)))
         return float(np.percentile(line_vals, 35)) / med_bg
 
-    rx = _axis_ratio(gx, zone.cols, cw)
-    ry = _axis_ratio(gy, zone.rows, ch)
+    rx = _axis_ratio(gx, zone.cols)
+    ry = _axis_ratio(gy, zone.rows)
 
-    # Open PoE 2 grids have crisp regular grid borders on BOTH axes
-    return rx >= 1.32 and ry >= 1.32
+    is_open = rx >= 1.22 and ry >= 1.22
+    return (is_open, rx, ry, p30, p60)
+
+
+def is_panel_open(screen_bgr: np.ndarray, zone: ScanZone) -> bool:
+    """Heuristically verify that a PoE 2 grid UI panel is actually open inside `zone`.
+
+    Works identically across 1080p, 2K (1440p), 4K (2160p), and ultrawide by normalizing
+    the ROI to a canonical per-cell resolution before evaluating Sobel grid periodicity.
+    """
+    ok, _, _, _, _ = _panel_open_metrics(screen_bgr, zone)
+    return ok
+
+
+def locate_grid_zone(screen_bgr: np.ndarray, zone: ScanZone) -> tuple[ScanZone, bool]:
+    """Locate and snap a PoE 2 grid panel anywhere in its expected screen half.
+
+    Fast path (~2ms): refines `zone` near its current coordinates and checks `is_panel_open`.
+    Fallback (~5ms): if the panel is shifted (e.g. 2K/4K, 21:9 ultrawide, 16:10, Expedition
+    vendor offset, or stale calibration), scans the relevant screen region at normalized
+    540p scale using vectorized Sobel comb correlation and snaps to exact full-res borders.
+    """
+    refined = refine_zone_grid(screen_bgr, zone)
+    if is_panel_open(screen_bgr, refined):
+        return refined, True
+
+    H, W = screen_bgr.shape[:2]
+    if H < 300 or W < 400:
+        return refined, False
+
+    # Choose search window by zone_type
+    if zone.zone_type in ("ritual", "expedition", "stash", "stash_quad"):
+        sx0, sx1 = 0, int(round(W * 0.72))
+        sy0, sy1 = int(round(H * 0.04)), int(round(H * 0.92))
+    elif zone.zone_type == "inventory":
+        sx0, sx1 = int(round(W * 0.42)), W
+        sy0, sy1 = int(round(H * 0.35)), int(round(H * 0.96))
+    else:
+        sx0, sx1 = 0, W
+        sy0, sy1 = 0, H
+
+    if (sx1 - sx0) < 120 or (sy1 - sy0) < 120:
+        return refined, False
+
+    # Downscale search area to canonical H_work = 540 so 1080p/2K/4K have identical cell geometry
+    scale = 540.0 / float(H)
+    sw = max(64, int(round((sx1 - sx0) * scale)))
+    sh = max(64, int(round((sy1 - sy0) * scale)))
+    work_bgr = cv2.resize(screen_bgr[sy0:sy1, sx0:sx1], (sw, sh), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    dark_mask = (gray < 60.0).astype(np.float32)
+
+    # Prefix sums for O(1) strip averaging
+    cs_gx = np.zeros((sh + 1, sw), dtype=np.float32)
+    cs_gx[1:, :] = np.cumsum(gx, axis=0)
+    cs_gy = np.zeros((sh, sw + 1), dtype=np.float32)
+    cs_gy[:, 1:] = np.cumsum(gy, axis=1)
+    cs_dark = np.zeros((sh + 1, sw + 1), dtype=np.float32)
+    cs_dark[1:, 1:] = np.cumsum(np.cumsum(dark_mask, axis=0), axis=1)
+
+    # Expected cell size in work pixels (PoE 2 UI scales with min(H, W * 9/16))
+    ui_h = min(float(H), float(W) * (9.0 / 16.0))
+    base_cell_full = ui_h * (0.02446 if max(zone.cols, zone.rows) >= 20 else 0.04893)
+    est_cell = base_cell_full * scale
+
+    best_score = 0.0
+    best_box: tuple[int, int, int, int] | None = None
+
+    for cell in np.linspace(est_cell * 0.86, est_cell * 1.14, 7):
+        gw_px = int(round(zone.cols * cell))
+        gh_px = int(round(zone.rows * cell))
+        if gw_px < zone.cols * 6 or gh_px < zone.rows * 6 or gw_px >= sw - 2 or gh_px >= sh - 2:
+            continue
+
+        x_offsets = np.rint(np.arange(0, zone.cols + 1) * cell).astype(int)
+        y_offsets = np.rint(np.arange(0, zone.rows + 1) * cell).astype(int)
+        y_offsets = np.clip(y_offsets, 0, gh_px - 1)
+        max_x0 = sw - gw_px - 1
+        max_y0 = sh - gh_px - 1
+        if max_x0 <= 0 or max_y0 <= 0:
+            continue
+
+        y_step = max(3, int(round(cell * 0.22)))
+        area = float(gw_px * gh_px)
+        x0_arr = np.arange(max_x0 + 1, dtype=np.int32)
+
+        for y0_w in range(0, max_y0 + 1, y_step):
+            y1_w = y0_w + gh_px
+            prof_x = (cs_gx[y1_w] - cs_gx[y0_w]) / float(gh_px)
+            # Vectorized comb sum across all valid x0 (including outer borders)
+            comb_x = np.zeros(max_x0 + 1, dtype=np.float32)
+            for off in x_offsets:
+                comb_x += prof_x[off : off + max_x0 + 1]
+
+            # Vectorized dark-interior fraction for every x0 prevents 1-cell shift onto bright gameplay
+            dark_sums = (
+                cs_dark[y1_w, x0_arr + gw_px]
+                - cs_dark[y0_w, x0_arr + gw_px]
+                - cs_dark[y1_w, x0_arr]
+                + cs_dark[y0_w, x0_arr]
+            )
+            dark_ratios = dark_sums / area
+            valid_x = dark_ratios >= 0.32
+            if not np.any(valid_x):
+                continue
+
+            x_scores = np.where(valid_x, comb_x * (0.35 + 0.65 * dark_ratios), -1.0)
+            x0_w = int(np.argmax(x_scores))
+            x1_w = x0_w + gw_px
+            dark_ratio = float(dark_ratios[x0_w])
+
+            med_x = max(1.0, float(np.median(prof_x[x0_w:x1_w])))
+            rx_est = float(comb_x[x0_w]) / (max(1, len(x_offsets)) * med_x)
+            if rx_est < 1.18:
+                continue
+
+            prof_y = (cs_gy[y0_w:y1_w, x1_w] - cs_gy[y0_w:y1_w, x0_w]) / float(gw_px)
+            med_y = max(1.0, float(np.median(prof_y)))
+            yr = max(1, y_step // 2)
+            y_peaks = np.maximum.reduce([prof_y[np.clip(y_offsets + d, 0, gh_px - 1)] for d in range(-yr, yr + 1)])
+            ry_est = float(y_peaks.mean()) / med_y
+            if ry_est < 1.18:
+                continue
+
+            score = (min(rx_est, ry_est) + 0.25 * (rx_est + ry_est)) * (0.40 + 0.60 * dark_ratio)
+            if score > best_score:
+                best_score = score
+                best_box = (x0_w, y0_w, gw_px, gh_px)
+
+    if best_box is None:
+        return refined, False
+
+    bx, by, bw, bh = best_box
+    cand = ScanZone(
+        name=zone.name,
+        x=sx0 + int(round(bx / scale)),
+        y=sy0 + int(round(by / scale)),
+        width=int(round(bw / scale)),
+        height=int(round(bh / scale)),
+        cols=zone.cols,
+        rows=zone.rows,
+        enabled=zone.enabled,
+        zone_type=zone.zone_type,
+    )
+    snapped = refine_zone_grid(screen_bgr, cand)
+    if is_panel_open(screen_bgr, snapped):
+        return snapped, True
+    return refined, False
 
 
 def compute_zone_signature(screen_bgr: np.ndarray, zone: ScanZone) -> np.ndarray | None:
@@ -126,27 +283,34 @@ def _find_best_grid_axis(
     count: int,
     est_step: float,
     est_start: float,
+    max_shift: int | None = None,
 ) -> tuple[float, float] | None:
     n = len(profile)
-    step_min = max(10.0, est_step * 0.94)
-    step_max = est_step * 1.06
-    pad = min(18, max(6, int(est_step * 0.35)))
+    step_min = max(10.0, est_step * 0.90)
+    step_max = est_step * 1.10
+    pad = max(10, int(round(est_step * 0.55))) if max_shift is None else max(6, int(max_shift))
     start_min = max(0, int(est_start - pad))
     start_max = min(n - 1, int(est_start + pad))
+    if start_max < start_min:
+        return None
 
+    starts = np.arange(start_min, start_max + 1, dtype=np.int32)
     best_score = -1.0
     best_pair: tuple[float, float] | None = None
 
-    for step in np.linspace(step_min, step_max, 45):
-        span = step * count
-        for start in range(start_min, start_max + 1):
-            if int(round(start + span)) >= n:
-                continue
-            idxs = np.rint(start + np.arange(count + 1) * step).astype(int)
-            score = float(profile[idxs].sum())
-            if score > best_score:
-                best_score = score
-                best_pair = (float(start), float(step))
+    for step in np.linspace(step_min, step_max, 41):
+        span = int(round(step * count))
+        valid_starts = starts[starts + span < n]
+        if valid_starts.size == 0:
+            continue
+        offsets = np.rint(np.arange(count + 1) * step).astype(np.int32)
+        # Vectorized evaluation across all candidate starts
+        scores = profile[valid_starts[:, None] + offsets[None, :]].sum(axis=1)
+        idx = int(np.argmax(scores))
+        sc = float(scores[idx])
+        if sc > best_score:
+            best_score = sc
+            best_pair = (float(valid_starts[idx]), float(step))
     return best_pair
 
 

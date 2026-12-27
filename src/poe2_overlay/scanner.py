@@ -9,7 +9,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from .grid_detector import detect_occupied_cells, is_panel_open, refine_zone_grid
+from .grid_detector import detect_occupied_cells, is_panel_open, locate_grid_zone, refine_zone_grid
 from .models import DetectedItem, PriceEntry, ScanZone
 from .pricing import PriceCatalog, icon_cache_path
 from .stack_reader import StackSizeReader
@@ -243,6 +243,10 @@ class GridItemScanner:
 
         logger.info("Prepared %d CV templates across %d batched BLAS groups", loaded, len(self.groups))
 
+    @property
+    def template_count(self) -> int:
+        return sum(len(g.metas) for g in self.groups)
+
     def scan_zone(
         self,
         screen_bgr: np.ndarray,
@@ -253,14 +257,20 @@ class GridItemScanner:
         check_open: bool = True,
         read_stacks: bool = True,
         mark_best_pick: bool = False,
+        auto_locate: bool = True,
     ) -> tuple[ScanZone, list[DetectedItem]]:
         """Scan a calibrated grid zone and return (refined_zone, matched_items)."""
         if not zone.enabled:
             return zone, []
 
-        rz = refine_zone_grid(screen_bgr, zone) if refine_grid else zone
-        if check_open and not is_panel_open(screen_bgr, rz):
-            return rz, []
+        if refine_grid and auto_locate:
+            rz, panel_open = locate_grid_zone(screen_bgr, zone)
+            if check_open and not panel_open:
+                return rz, []
+        else:
+            rz = refine_zone_grid(screen_bgr, zone) if refine_grid else zone
+            if check_open and not is_panel_open(screen_bgr, rz):
+                return rz, []
 
         occupied = detect_occupied_cells(screen_bgr, rz)
         if not occupied.any():
