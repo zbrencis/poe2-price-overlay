@@ -299,7 +299,6 @@ class _GridScanThread(QThread):
         active_types: set[str] = set()
         ritual_sig = None
 
-        stash_open = is_stash_open_in_screen(self.screen_bgr)
         expedition_enabled = any(z.zone_type == "expedition" for z in self.zones)
         expedition_open = expedition_enabled and is_expedition_book_open(self.screen_bgr)
 
@@ -324,7 +323,7 @@ class _GridScanThread(QThread):
             for zone in self.zones:
                 if zone.zone_type == "expedition":
                     continue
-                if zone.zone_type == "ritual" and (stash_open or expedition_open):
+                if zone.zone_type == "ritual" and expedition_open:
                     continue
                 local_zone = ScanZone(
                     name=zone.name,

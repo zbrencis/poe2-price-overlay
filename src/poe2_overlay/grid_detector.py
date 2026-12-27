@@ -172,9 +172,11 @@ def is_stash_open_in_screen(screen_bgr: np.ndarray) -> bool:
     if not fast_roi_might_be_dark_panel(screen_bgr[sy : sy + sh, sx : sx + sw]):
         return False
 
+    # Use tight search_pad so Stash check stays strictly on the far-left edge and never overlaps Ritual
+    tight_pad = max(10, int(round(ui_h * 0.014)))
     for cols, rows, zt in ((12, 12, "stash"), (24, 24, "stash_quad")):
         z = ScanZone(name="Stash", x=sx, y=sy, width=sw, height=sh, cols=cols, rows=rows, enabled=True, zone_type=zt)
-        rz = refine_zone_grid(screen_bgr, z)
+        rz = refine_zone_grid(screen_bgr, z, search_pad=tight_pad)
         if is_panel_open(screen_bgr, rz):
             return True
     return False
@@ -187,13 +189,13 @@ def locate_grid_zone(screen_bgr: np.ndarray, zone: ScanZone) -> tuple[ScanZone, 
     Fallback (~40ms, used on manual F7): scans the valid region for `zone.zone_type` at normalized
     540p scale. Ritual and Expedition are strictly prevented from matching the far-left Stash panel.
     """
-    # Never misidentify an open Stash (or its tab list) as Ritual or Expedition
-    if zone.zone_type in ("ritual", "expedition") and is_stash_open_in_screen(screen_bgr):
-        return zone, False
-
     refined = refine_zone_grid(screen_bgr, zone)
     if is_panel_open(screen_bgr, refined):
         return refined, True
+
+    # Never fall back to wide search for Ritual/Expedition while Stash is open
+    if zone.zone_type in ("ritual", "expedition") and is_stash_open_in_screen(screen_bgr):
+        return refined, False
 
     H, W = screen_bgr.shape[:2]
     if H < 300 or W < 400:
