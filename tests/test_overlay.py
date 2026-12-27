@@ -1049,5 +1049,23 @@ def test_expedition_runeshape_book_detection_and_ocr(tmp_path: Path) -> None:
     assert all(d.screen_x >= bx + bw for d in dets)
 
 
+def test_dark_passive_tree_nodes_rejected_by_is_panel_open() -> None:
+    import cv2
+    from poe2_overlay.grid_detector import is_panel_open, locate_grid_zone
+
+    W, H = 1920, 1080
+    # Near-black passive tree backdrop with scattered glowing circular nodes (no continuous grid lines)
+    screen = np.full((H, W, 3), 10, dtype=np.uint8)
+    rng = np.random.default_rng(123)
+    for _ in range(90):
+        cx = int(rng.integers(100, W - 100))
+        cy = int(rng.integers(100, H - 100))
+        cv2.circle(screen, (cx, cy), 14, (70, 85, 110), 2)
+    ritual = next(z for z in OverlayConfig.default_zones_for_resolution(W, H) if z.zone_type == "ritual")
+    assert is_panel_open(screen, ritual) is False
+    assert locate_grid_zone(screen, ritual)[1] is False
+
+
+
 
 

@@ -90,31 +90,43 @@ def _panel_open_metrics(screen_bgr: np.ndarray, zone: ScanZone) -> tuple[bool, f
     if any(float(np.percentile(strip, 35)) > 62.0 for strip in edge_strips):
         return (False, 0.0, 0.0, p30, p60)
 
-    # Check 2: Grid periodicity along X and Y (Sobel peak at grid lines vs interior median)
-    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)).mean(axis=0)
-    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)).mean(axis=1)
+    # Check 2: Grid periodicity AND line continuity along X and Y
+    # Real PoE 2 grids have continuous straight borders from edge to edge (~0.95-1.00);
+    # the Passive Skill Tree / Atlas / dark terrain only have scattered nodes/circles (< 0.60).
+    gx2 = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    gy2 = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    gx = gx2.mean(axis=0)
+    gy = gy2.mean(axis=1)
 
     step = float(cell_norm)
 
-    def _axis_ratio(prof: np.ndarray, count: int) -> float:
+    def _axis_stats(prof: np.ndarray, edge2d: np.ndarray, count: int, vertical: bool) -> tuple[float, float]:
         n = len(prof)
         win = 2
         line_vals = []
+        cont_vals = []
         for k in range(1, count):
             idx = int(round(k * step))
             lo = max(0, idx - win)
             hi = min(n, idx + win + 1)
             if hi > lo:
                 line_vals.append(float(prof[lo:hi].max()))
+                if vertical:
+                    strip_max = edge2d[:, lo:hi].max(axis=1)
+                else:
+                    strip_max = edge2d[lo:hi, :].max(axis=0)
+                cont_vals.append(float((strip_max > 10.0).mean()))
         if not line_vals:
-            return 0.0
+            return (0.0, 0.0)
         med_bg = max(1.0, float(np.median(prof)))
-        return float(np.percentile(line_vals, 35)) / med_bg
+        ratio = float(np.percentile(line_vals, 35)) / med_bg
+        continuity = float(np.percentile(cont_vals, 25))
+        return (ratio, continuity)
 
-    rx = _axis_ratio(gx, zone.cols)
-    ry = _axis_ratio(gy, zone.rows)
+    rx, cx_cont = _axis_stats(gx, gx2, zone.cols, vertical=True)
+    ry, cy_cont = _axis_stats(gy, gy2, zone.rows, vertical=False)
 
-    is_open = rx >= 1.22 and ry >= 1.22
+    is_open = rx >= 1.22 and ry >= 1.22 and cx_cont >= 0.72 and cy_cont >= 0.72
     return (is_open, rx, ry, p30, p60)
 
 
