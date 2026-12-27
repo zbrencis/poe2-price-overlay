@@ -997,4 +997,57 @@ def test_stash_open_never_triggers_ritual_or_expedition() -> None:
     assert fast_roi_might_be_dark_panel(bright) is False
 
 
+def test_expedition_runeshape_book_detection_and_ocr(tmp_path: Path) -> None:
+    from poe2_overlay.expedition_scanner import (
+        expedition_book_rect,
+        is_expedition_book_open,
+        parse_expedition_row_text,
+        scan_expedition_book,
+    )
+
+    assert parse_expedition_row_text("Runeshape Combinations") is None
+    assert parse_expedition_row_text("Skill Level 20: Rain of Blades") is None
+    assert parse_expedition_row_text("1x Greater Chaos Orb") == (1, "Greater Chaos Orb")
+    assert parse_expedition_row_text("3x Gemcutter's Prism") == (3, "Gemcutter's Prism")
+    assert parse_expedition_row_text("1x Saqawal's Rune of Memory") == (1, "Saqawal's Rune of Memory")
+
+    # Synthetic 2K screen with warm beige parchment book on the far left
+    W, H = 2560, 1440
+    screen = np.full((H, W, 3), 25, dtype=np.uint8)
+    assert is_expedition_book_open(screen) is False
+
+    bx, by, bw, bh = expedition_book_rect(W, H)
+    # BGR warm parchment color (B=112, G=134, R=148)
+    screen[by : by + bh, bx : bx + bw] = (112, 134, 148)
+    assert is_expedition_book_open(screen) is True
+
+    rates = EconomyRates(league="Conquerors of Wraeclast", exalted_per_divine=300.0)
+    cat = PriceCatalog(
+        league="Conquerors of Wraeclast",
+        rates=rates,
+        entries=[
+            PriceEntry("gc", "Greater Chaos Orb", "Currency", 45.0, 45.0 / 300.0),
+            PriceEntry("gp", "Gemcutter's Prism", "Currency", 6.0, 6.0 / 300.0),
+            PriceEntry("srm", "Saqawal's Rune of Memory", "Runes", 900.0, 3.0),
+        ],
+        icon_dir=tmp_path,
+    )
+    fake_ocr = lambda _: [
+        ("Runeshape Combinations", 40, 10, 200, 24),
+        ("Skill Level 20: Rain of Blades", 50, 60, 280, 26),
+        ("1x Greater Chaos Orb", 80, 120, 220, 26),
+        ("3x Gemcutters Prism", 80, 190, 220, 26),
+        ("1x Saqawal's Rune of Memory", 60, 260, 260, 26),
+    ]
+    rz, dets = scan_expedition_book(screen, cat, ocr_fn=fake_ocr)
+    assert rz.zone_type == "expedition"
+    assert len(dets) == 3
+    assert dets[0].entry.name == "Greater Chaos Orb" and dets[0].total_exalted == pytest.approx(45.0)
+    assert dets[1].entry.name == "Gemcutter's Prism" and dets[1].stack_size == 3 and dets[1].total_exalted == pytest.approx(18.0)
+    assert dets[2].entry.name == "Saqawal's Rune of Memory" and dets[2].total_divine == pytest.approx(3.0)
+    # Badges must sit to the right of the parchment book so they never obscure text
+    assert all(d.screen_x >= bx + bw for d in dets)
+
+
+
 

@@ -41,6 +41,12 @@ from ..alerts import find_divine_jackpots, play_divine_chime
 from ..clipboard_parser import parse_poe2_clipboard, price_clipboard_item
 from ..config import OverlayConfig
 from ..defer_tracker import DeferredItem, DeferTracker
+from ..expedition_scanner import (
+    expedition_book_rect,
+    is_expedition_book_open,
+    is_expedition_parchment_roi,
+    scan_expedition_book,
+)
 from ..grid_detector import (
     compute_zone_signature,
     fast_roi_might_be_dark_panel,
@@ -294,16 +300,31 @@ class _GridScanThread(QThread):
         ritual_sig = None
 
         stash_open = is_stash_open_in_screen(self.screen_bgr)
+        expedition_enabled = any(z.zone_type == "expedition" for z in self.zones)
+        expedition_open = expedition_enabled and is_expedition_book_open(self.screen_bgr)
 
-        def _scan_pass(check_open_flag: bool) -> tuple[list[ScanZone], list[DetectedItem], set[str], object]:
-            pass_zones: list[ScanZone] = []
-            pass_dets: list[DetectedItem] = []
-            pass_types: set[str] = set()
-            pass_sig = None
-            vendor_candidates: list[tuple[ScanZone, list[DetectedItem], object]] = []
+        try:
+            if expedition_open:
+                exp_rz, exp_dets = scan_expedition_book(
+                    self.screen_bgr,
+                    self.scanner.catalog,
+                    min_exalted=self.min_exalted,
+                )
+                if exp_dets:
+                    ritual_sig = compute_zone_signature(self.screen_bgr, exp_rz)
+                    exp_rz.x += self.ox
+                    exp_rz.y += self.oy
+                    for d in exp_dets:
+                        d.screen_x += self.ox
+                        d.screen_y += self.oy
+                    refined_zones.append(exp_rz)
+                    all_detections.extend(exp_dets)
+                    active_types.add("expedition")
 
             for zone in self.zones:
-                if stash_open and zone.zone_type in ("ritual", "expedition"):
+                if zone.zone_type == "expedition":
+                    continue
+                if zone.zone_type == "ritual" and (stash_open or expedition_open):
                     continue
                 local_zone = ScanZone(
                     name=zone.name,
@@ -321,47 +342,23 @@ class _GridScanThread(QThread):
                     local_zone,
                     match_threshold=self.match_threshold,
                     min_exalted=self.min_exalted,
-                    check_open=check_open_flag,
+                    check_open=self.check_open,
                     read_stacks=self.read_stacks,
                     mark_best_pick=False,
                     auto_locate=not self.silent_empty,
                 )
-                sig = compute_zone_signature(self.screen_bgr, rz) if (zone.zone_type in ("ritual", "expedition") and dets) else None
+                if zone.zone_type == "ritual" and dets:
+                    ritual_sig = compute_zone_signature(self.screen_bgr, rz)
 
                 rz.x += self.ox
                 rz.y += self.oy
                 for d in dets:
                     d.screen_x += self.ox
                     d.screen_y += self.oy
-
-                if not dets:
-                    continue
-
-                if zone.zone_type in ("ritual", "expedition"):
-                    vendor_candidates.append((rz, dets, sig))
-                else:
-                    pass_zones.append(rz)
-                    pass_dets.extend(dets)
-                    pass_types.add(zone.zone_type)
-
-            # Ritual and Expedition share the left-side vendor slot; keep the stronger match if both fire
-            if vendor_candidates:
-                best_rz, best_dets, best_sig = max(
-                    vendor_candidates,
-                    key=lambda item: (len(item[1]), sum(d.confidence for d in item[1])),
-                )
-                pass_zones.insert(0, best_rz)
-                pass_dets = list(best_dets) + pass_dets
-                pass_types.add(best_rz.zone_type)
-                pass_sig = best_sig
-
-            return pass_zones, pass_dets, pass_types, pass_sig
-
-        try:
-            refined_zones, all_detections, active_types, ritual_sig = _scan_pass(self.check_open)
-            # On manual F7 press, if strict panel-open detection missed, try once more without the gate
-            if not all_detections and not self.silent_empty and self.check_open:
-                refined_zones, all_detections, active_types, ritual_sig = _scan_pass(False)
+                if dets:
+                    refined_zones.append(rz)
+                    all_detections.extend(dets)
+                    active_types.add(zone.zone_type)
         except Exception:
             logger.exception("Grid scan worker failed")
 
@@ -1042,49 +1039,75 @@ class ControlPanelWindow(QMainWindow):
             return
 
         ox, oy, mon_w, mon_h = get_active_monitor_bounds()
-        mapped_watched = self._zones_for_capture(ox, oy, mon_w, mon_h, watched_zones)
+        exp_enabled = any(z.zone_type == "expedition" for z in watched_zones)
+        ritual_zones = [z for z in watched_zones if z.zone_type == "ritual"]
 
-        # Grab ONLY the tight bounding box around Ritual/Expedition (never the full 2K/4K screen!)
-        pad = max(24, int(round(max(z.cell_width for z in mapped_watched) * 0.65)))
-        cap_x0 = max(ox, min(z.x for z in mapped_watched) - pad)
-        cap_y0 = max(oy, min(z.y for z in mapped_watched) - pad)
-        cap_x1 = min(ox + mon_w, max(z.x + z.width for z in mapped_watched) + pad)
-        cap_y1 = min(oy + mon_h, max(z.y + z.height for z in mapped_watched) + pad)
-        cap_w = cap_x1 - cap_x0
-        cap_h = cap_y1 - cap_y0
-        if cap_w < 100 or cap_h < 100:
-            return
-
-        try:
-            if self.overlay.has_scan_results:
-                with self.overlay.excluded_from_capture():
-                    roi_bgr = capture_region_bgr(cap_x0, cap_y0, cap_w, cap_h)
-            else:
-                roi_bgr = capture_region_bgr(cap_x0, cap_y0, cap_w, cap_h)
-        except Exception:
-            return
-
-        # Fast ~0.1ms pre-check: reject bright gameplay immediately with near-0% CPU
         open_refined: Optional[ScanZone] = None
-        if fast_roi_might_be_dark_panel(roi_bgr):
-            for wz in mapped_watched:
-                local = ScanZone(
-                    name=wz.name,
-                    x=wz.x - cap_x0,
-                    y=wz.y - cap_y0,
-                    width=wz.width,
-                    height=wz.height,
-                    cols=wz.cols,
-                    rows=wz.rows,
-                    enabled=True,
-                    zone_type=wz.zone_type,
-                )
-                refined = refine_zone_grid(roi_bgr, local)
-                if is_panel_open(roi_bgr, refined):
-                    open_refined = refined
-                    break
+        roi_bgr: Optional[np.ndarray] = None
 
-        if open_refined is None:
+        # 1. Check Expedition ('Runeshape Combinations' parchment book on far left, ~0.2ms)
+        if exp_enabled:
+            bx, by, bw, bh = expedition_book_rect(mon_w, mon_h)
+            try:
+                if self.overlay.has_scan_results:
+                    with self.overlay.excluded_from_capture():
+                        exp_roi = capture_region_bgr(ox + bx, oy + by, bw, bh)
+                else:
+                    exp_roi = capture_region_bgr(ox + bx, oy + by, bw, bh)
+                if is_expedition_parchment_roi(exp_roi):
+                    roi_bgr = exp_roi
+                    open_refined = ScanZone(
+                        name="Expedition",
+                        x=0,
+                        y=0,
+                        width=bw,
+                        height=bh,
+                        cols=1,
+                        rows=10,
+                        enabled=True,
+                        zone_type="expedition",
+                    )
+            except Exception:
+                pass
+
+        # 2. Check Ritual Favours (12x10 dark obsidian grid, ~0.2ms idle pre-check)
+        if open_refined is None and ritual_zones:
+            mapped_ritual = self._zones_for_capture(ox, oy, mon_w, mon_h, ritual_zones)
+            rz = mapped_ritual[0]
+            pad = max(24, int(round(rz.cell_width * 0.65)))
+            cap_x0 = max(ox, rz.x - pad)
+            cap_y0 = max(oy, rz.y - pad)
+            cap_x1 = min(ox + mon_w, rz.x + rz.width + pad)
+            cap_y1 = min(oy + mon_h, rz.y + rz.height + pad)
+            cap_w = cap_x1 - cap_x0
+            cap_h = cap_y1 - cap_y0
+            if cap_w >= 100 and cap_h >= 100:
+                try:
+                    if self.overlay.has_scan_results:
+                        with self.overlay.excluded_from_capture():
+                            rit_roi = capture_region_bgr(cap_x0, cap_y0, cap_w, cap_h)
+                    else:
+                        rit_roi = capture_region_bgr(cap_x0, cap_y0, cap_w, cap_h)
+                    if fast_roi_might_be_dark_panel(rit_roi):
+                        local = ScanZone(
+                            name=rz.name,
+                            x=rz.x - cap_x0,
+                            y=rz.y - cap_y0,
+                            width=rz.width,
+                            height=rz.height,
+                            cols=rz.cols,
+                            rows=rz.rows,
+                            enabled=True,
+                            zone_type=rz.zone_type,
+                        )
+                        refined = refine_zone_grid(rit_roi, local)
+                        if is_panel_open(rit_roi, refined):
+                            roi_bgr = rit_roi
+                            open_refined = refined
+                except Exception:
+                    pass
+
+        if open_refined is None or roi_bgr is None:
             self._ritual_was_open = False
             self._ritual_manually_hidden = False
             if self.overlay.has_scan_results and has_auto_active:
@@ -1108,16 +1131,17 @@ class ControlPanelWindow(QMainWindow):
                 self.trigger_grid_scan(silent_empty=True)
                 return
 
-        # Case 2: Panel already showing -> auto-rescan on Reroll
+        # Case 2: Panel already showing -> auto-rescan on Reroll / Expedition combination change
         if (
             self.config.auto_scan_ritual_reroll
             and self.overlay.has_scan_results
             and has_auto_active
             and sig is not None
         ):
+            change_thresh = 8.0 if open_refined.zone_type == "expedition" else 14.0
             if self._last_ritual_sig is not None:
                 diff = float(np.abs(sig - self._last_ritual_sig).mean())
-                if diff > 14.0:
+                if diff > change_thresh:
                     self._last_ritual_sig = sig
                     self.trigger_grid_scan(silent_empty=True)
             else:
