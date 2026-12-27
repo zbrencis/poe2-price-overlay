@@ -152,14 +152,15 @@ def is_expedition_book_open(screen_bgr: np.ndarray) -> bool:
 
 
 def _prepare_ocr_crop(book_bgr: np.ndarray) -> tuple[np.ndarray, float, int]:
-    """Crop the right-side item-name column of the parchment book and enhance contrast for OCR.
+    """Crop the right-side item-name column of the parchment book and produce clean black-on-white OCR input.
 
     Returns (enhanced_bgr, scale_factor, x_crop_offset).
     """
     bh, bw = book_bgr.shape[:2]
-    # Skip the left rune-icon columns (first ~38% of book width) so OCR sees clean right-aligned item text
+    # Skip left rune-icon columns (38%) and right dark wooden border (3%)
     x_crop = int(round(bw * 0.38))
-    text_roi = book_bgr[:, x_crop:]
+    x_end = max(x_crop + 20, int(round(bw * 0.97)))
+    text_roi = book_bgr[:, x_crop:x_end]
 
     gray = cv2.cvtColor(text_roi, cv2.COLOR_BGR2GRAY)
     # Upscale small resolutions so OCR accuracy stays high on 1080p and 2K
@@ -169,11 +170,8 @@ def _prepare_ocr_crop(book_bgr: np.ndarray) -> tuple[np.ndarray, float, int]:
         (max(1, int(round(text_roi.shape[1] * scale))), max(1, int(round(bh * scale)))),
         interpolation=cv2.INTER_CUBIC,
     )
-    # Enhance dark-ink-on-parchment contrast
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    enh = clahe.apply(up)
-    # Normalize bright parchment background toward white while keeping dark ink crisp
-    enh = np.clip((enh.astype(np.float32) - 55.0) * (255.0 / 135.0), 0, 255).astype(np.uint8)
+    # Clean contrast stretch (no CLAHE noise on empty parchment diagrams): dark ink -> black, beige -> crisp white
+    enh = np.clip((up.astype(np.float32) - 55.0) * (255.0 / 105.0), 0, 255).astype(np.uint8)
     return cv2.cvtColor(enh, cv2.COLOR_GRAY2BGR), scale, x_crop
 
 
@@ -323,16 +321,16 @@ def scan_expedition_book(
         if entry is None:
             continue
 
-        # Map OCR bounding box midpoint back to screen coordinates
+        # Map OCR bounding box midpoint back to screen coordinates; size to full parchment row height
         row_cy = by + int(round((ly + lh * 0.5) / scale))
-        sh = max(26, int(round(lh / scale)) + 10)
+        sh = max(34, int(round(bh * 0.064)))
         sy = max(by, row_cy - sh // 2)
         # Avoid duplicate detections on the same row
         if any(abs(row_cy - prev_y) < max(16, int(bh * 0.032)) for prev_y in seen_y):
             continue
         seen_y.append(row_cy)
 
-        badge_w = max(68, int(round(bw * 0.16)))
+        badge_w = max(84, int(round(bw * 0.19)))
         sx = min(W - badge_w - 4, bx + bw + 8)
         det = DetectedItem(
             zone_name="Expedition",

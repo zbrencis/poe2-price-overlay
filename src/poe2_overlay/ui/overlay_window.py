@@ -707,34 +707,34 @@ class PriceOverlayWindow(QWidget):
         sw = max(14, self._to_logical(det.screen_w))
         sh = max(14, self._to_logical(det.screen_h))
 
-        # Sleek, uncluttered row pill for Expedition ('Runeshape Combinations') — no outer box or duplicate xN tag
+        # Sleek, full-row-height pill for Expedition ('Runeshape Combinations') — large legible price + orb icon
         if det.zone_name == "Expedition":
-            scaled_pt = max(9, int(round(9.4 * self.badge_scale)))
+            scaled_pt = max(11, int(round(11.8 * self.badge_scale)))
             price_font = QFont("Segoe UI", scaled_pt, QFont.Weight.ExtraBold)
             painter.setFont(price_font)
             fm = QFontMetrics(price_font)
-            icon_sz = max(14, int(round(15.5 * self.badge_scale)))
-            gap = 4
+            icon_sz = max(18, int(round(19.5 * self.badge_scale)))
+            gap = 5
             text_w = fm.horizontalAdvance(amt_str)
             content_w = text_w + gap + icon_sz
-            pw = max(content_w + 16, 54)
-            ph = max(fm.height(), icon_sz) + 6
+            pw = max(content_w + 20, 72)
+            ph = max(sh - 4, fm.height() + 8, icon_sz + 8)
             px = sx
             py = int(sy + (sh - ph) / 2)
             self._fill_gradient_pill(
                 painter,
                 QRectF(px, py, pw, ph),
-                6.0,
+                6.5,
                 bg_top,
                 bg_bot,
                 border_hex,
-                2.0 if tier in ("mirror", "divine", "high") else 1.4,
-                int(248 * self.badge_opacity),
+                2.2 if tier in ("mirror", "divine", "high") else 1.6,
+                int(250 * self.badge_opacity),
             )
             start_x = px + (pw - content_w) // 2
             self._draw_shadowed_text(
                 painter,
-                QRect(start_x, py, text_w + 3, ph),
+                QRect(start_x, py, text_w + 4, ph),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 amt_str,
                 text_hex,

@@ -1138,7 +1138,7 @@ class ControlPanelWindow(QMainWindow):
             and has_auto_active
             and sig is not None
         ):
-            change_thresh = 8.0 if open_refined.zone_type == "expedition" else 14.0
+            change_thresh = 4.5 if open_refined.zone_type == "expedition" else 14.0
             if self._last_ritual_sig is not None:
                 diff = float(np.abs(sig - self._last_ritual_sig).mean())
                 if diff > change_thresh:
