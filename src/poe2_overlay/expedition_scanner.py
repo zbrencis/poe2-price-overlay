@@ -22,8 +22,10 @@ from .pricing import PriceCatalog
 
 logger = logging.getLogger(__name__)
 
-# Matches lines like "1x Greater Chaos Orb", "3x Gemcutter's Prism", "1x Saqawal's Rune of Memory"
-_QTY_ITEM_RE = re.compile(r"(?:^|[\s\|\[\]\(\)])(\d{1,3})\s*[x×]\s+([A-Za-z][A-Za-z'\-\u00C0-\u024F ]{3,})$")
+# Matches lines like "1x Greater Chaos Orb", "lx Greater Jeweller's Orb", "3x Gemcutter's Prism"
+_QTY_ITEM_RE = re.compile(
+    r"(?:^|[\s\|\[\]\(\)])(\d{1,3}|[Il])[\s]*[x×]\s+([A-Za-z][A-Za-z'\-\u00C0-\u024F ]{3,})$"
+)
 _PLAIN_ITEM_RE = re.compile(r"([A-Za-z][A-Za-z'\-\u00C0-\u024F ]{4,})$")
 
 _IGNORE_PREFIXES = (
@@ -242,7 +244,8 @@ def parse_expedition_row_text(raw_text: str) -> Optional[tuple[int, str]]:
 
     m = _QTY_ITEM_RE.search(txt)
     if m:
-        qty = max(1, int(m.group(1)))
+        raw_qty = m.group(1)
+        qty = 1 if raw_qty in ("I", "l") else max(1, int(raw_qty))
         name = m.group(2).strip(" .,:;-|")
         return (qty, name) if len(name) >= 4 else None
 
@@ -320,16 +323,17 @@ def scan_expedition_book(
         if entry is None:
             continue
 
-        # Map OCR bounding box back to screen coordinates; dock badge cleanly at the right end of the row
-        sy = by + int(round(ly / scale))
-        sh = max(24, int(round(lh / scale)) + 10)
+        # Map OCR bounding box midpoint back to screen coordinates
+        row_cy = by + int(round((ly + lh * 0.5) / scale))
+        sh = max(26, int(round(lh / scale)) + 10)
+        sy = max(by, row_cy - sh // 2)
         # Avoid duplicate detections on the same row
-        if any(abs(sy - prev_y) < max(14, int(bh * 0.03)) for prev_y in seen_y):
+        if any(abs(row_cy - prev_y) < max(16, int(bh * 0.032)) for prev_y in seen_y):
             continue
-        seen_y.append(sy)
+        seen_y.append(row_cy)
 
-        badge_w = max(62, int(round(bw * 0.20)))
-        sx = min(W - badge_w - 4, bx + bw + 4)
+        badge_w = max(68, int(round(bw * 0.16)))
+        sx = min(W - badge_w - 4, bx + bw + 8)
         det = DetectedItem(
             zone_name="Expedition",
             col=0,
@@ -337,7 +341,7 @@ def scan_expedition_book(
             grid_w=1,
             grid_h=1,
             screen_x=sx,
-            screen_y=max(by, sy - 4),
+            screen_y=sy,
             screen_w=badge_w,
             screen_h=sh,
             entry=entry,

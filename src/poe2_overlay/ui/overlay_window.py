@@ -469,6 +469,10 @@ class PriceOverlayWindow(QWidget):
                 rx = int(zx + (zw - tw) / 2)
                 ry = int(zy + zh + max(8, int(zh * 0.022)))
                 self._ritual_header_bottom_y = ry + th
+            elif zone.zone_type == "expedition":
+                # Dock cleanly centered beneath the parchment book so it never covers 'Runeshape Combinations'
+                rx = int(zx + (zw - tw) / 2)
+                ry = int(zy + zh + 10)
             else:
                 rx = zx
                 ry = max(6, zy - th - 6)
@@ -702,6 +706,42 @@ class PriceOverlayWindow(QWidget):
         sy = self._to_logical(det.screen_y) - self.y()
         sw = max(14, self._to_logical(det.screen_w))
         sh = max(14, self._to_logical(det.screen_h))
+
+        # Sleek, uncluttered row pill for Expedition ('Runeshape Combinations') — no outer box or duplicate xN tag
+        if det.zone_name == "Expedition":
+            scaled_pt = max(9, int(round(9.4 * self.badge_scale)))
+            price_font = QFont("Segoe UI", scaled_pt, QFont.Weight.ExtraBold)
+            painter.setFont(price_font)
+            fm = QFontMetrics(price_font)
+            icon_sz = max(14, int(round(15.5 * self.badge_scale)))
+            gap = 4
+            text_w = fm.horizontalAdvance(amt_str)
+            content_w = text_w + gap + icon_sz
+            pw = max(content_w + 16, 54)
+            ph = max(fm.height(), icon_sz) + 6
+            px = sx
+            py = int(sy + (sh - ph) / 2)
+            self._fill_gradient_pill(
+                painter,
+                QRectF(px, py, pw, ph),
+                6.0,
+                bg_top,
+                bg_bot,
+                border_hex,
+                2.0 if tier in ("mirror", "divine", "high") else 1.4,
+                int(248 * self.badge_opacity),
+            )
+            start_x = px + (pw - content_w) // 2
+            self._draw_shadowed_text(
+                painter,
+                QRect(start_x, py, text_w + 3, ph),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                amt_str,
+                text_hex,
+            )
+            orb = self.icon_cache.get_pixmap(cur_key, icon_sz)
+            painter.drawPixmap(start_x + text_w + gap, py + (ph - icon_sz) // 2, orb)
+            return
 
         if frame_alpha > 0:
             if tier in ("mirror", "divine"):

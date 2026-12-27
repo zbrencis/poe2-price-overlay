@@ -1251,7 +1251,11 @@ class ControlPanelWindow(QMainWindow):
         if not self._last_scan_zones:
             return
         min_ex = self._effective_min_exalted()
-        visible = [d for d in self._last_scan_raw_detections if d.total_exalted >= min_ex]
+        visible = [
+            d
+            for d in self._last_scan_raw_detections
+            if d.zone_name == "Expedition" or d.total_exalted >= min_ex
+        ]
         hidden_count = max(0, len(self._last_scan_raw_detections) - len(visible))
 
         reroll_guard_item: Optional[DetectedItem] = None
